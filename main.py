@@ -2,6 +2,7 @@
 
 import M5
 import gc
+import os
 import ntptime
 from hardware import WDT, I2C, Pin
 import machine
@@ -29,9 +30,14 @@ EMERGENCY_PAUSE_INTERVAL = 1800  #sec = 30 mins
 MODES = ["full_all", "full_date", "full_battery", "basic", "flip_full_all", "flip_full_date", "flip_full_battery", "chart", "flip_chart"]
 SGVDICT_FILE = 'sgvdict.txt'
 RESPONSE_FILE = 'response.json'
-STATS_1D_FILE = 'stats1d.json'
-STATS_7D_FILE = 'stats7d.json'
-STATS_REFRESH_INTERVAL_SEC = 900 # Refresh secondary stats interval every 15 minutes
+STATS_INTERVALS = (1, 7, 30, 90)
+STATS_REFRESH_INTERVALS = {1: 900, 7: 900, 30: 3600, 90: 14400} # 15m / 15m / 1h / 4h
+NTP_RESYNC_INTERVAL_SEC = 86400 # Re-sync RTC with NTP once every 24 hours
+NTP_HOSTS = ("0.pool.ntp.org", "1.pool.ntp.org", "2.pool.ntp.org", "3.pool.ntp.org", "pool.ntp.org")
+ERROR_LOG_FILE = 'error.log'
+MAX_ERROR_LOG_BYTES = 16384
+BACKEND_STALL_TIMEOUT_SEC = 360 # Reboot if backendMonitor stalls > 6 minutes
+BRIGHTNESS_LEVELS = (1, 8, 20, 45, 90, 150, 210, 255)
 TOP_PANEL_BOTTOM_Y = 204
 BOTTOM_PANEL_DEFAULT_Y = 552
 SEPARATOR_THICKNESS = 5
@@ -69,12 +75,14 @@ SGV_TEXT_SIZE_Y = 5.5
 SGV_UNIT_SIZE = 1.1
 DIFF_TEXT_SIZE = 2.0
 BOTTOM_VAL_SIZE = 2.15
-stats1d = None
-stats7d = None
-lastStats1dFetch = 0
-lastStats7dFetch = 0
-lastStatsDay = None
-bottomModes = ["7d", "1d"]
+statsCache = {1: None, 7: None, 30: None, 90: None}
+lastStatsFetch = {1: 0, 7: 0, 30: 0, 90: 0}
+lastStatsDay = {1: None, 7: None, 30: None, 90: None}
+lastNtpSync = 0
+lastBackendHeartbeat = 0
+wakeBackend = False
+LOCAL_REFRESH_INTERVAL_SEC = 60 # Redraw freshness bar/age locally (no network) every minute
+bottomModes = ["1d", "7d", "30d", "90d"]
 bottomModeIdx = 0
 bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
 bottomPanelDirty = False
@@ -144,16 +152,32 @@ def readStatsFile(filename):
     pass
   return None
 
+def statsFilename(interval):
+  return f"stats{interval}d.json"
+
 def getBottomMode():
   global bottomModes, bottomModeIdx
   if not bottomModes:
-    return "7d"
+    return "1d"
   return bottomModes[bottomModeIdx % len(bottomModes)]
 
+def getBottomInterval():
+  m = getBottomMode()
+  if m.endswith("d"):
+    try:
+      return int(m[:-1])
+    except ValueError:
+      pass
+  return None
+
 def cycleBottomMode():
-  global bottomModes, bottomModeIdx
+  global bottomModes, bottomModeIdx, wakeBackend
   if len(bottomModes) > 1:
     bottomModeIdx = (bottomModeIdx + 1) % len(bottomModes)
+  iv = getBottomInterval()
+  if iv is not None:
+    if statsCache.get(iv) is None or (utime.time() - lastStatsFetch.get(iv, 0)) >= STATS_REFRESH_INTERVALS.get(iv, 3600):
+      wakeBackend = True # Fetch missing/stale stats right away instead of waiting for next 5-min cycle
   return getBottomMode()
     
 def saveSgvFile(sgvdict):
@@ -181,10 +205,34 @@ def readSgvFile():
   return d 
 
 def saveError(e):
-  now = utime.ticks_cpu()
-  filename = "error" + str(now) + ".txt"
-  with open(filename, 'w') as file:
-    sys.print_exception(e, file)
+  try:
+    mode_flag = 'a'
+    try:
+      if os.stat(ERROR_LOG_FILE)[6] >= MAX_ERROR_LOG_BYTES:
+        mode_flag = 'w'
+    except OSError:
+      mode_flag = 'w'
+    with open(ERROR_LOG_FILE, mode_flag) as file:
+      file.write("--- " + str(utime.time()) + " ---\n")
+      sys.print_exception(e, file)
+  except Exception:
+    pass
+
+def syncNtpTime(max_attempts=10):
+  for attempt in range(max_attempts):
+    host = NTP_HOSTS[attempt % len(NTP_HOSTS)]
+    try:
+      if not network.WLAN(network.STA_IF).isconnected():
+        connectToWifi(printText=False)
+      ntptime.host = host
+      ntptime.settime()
+      now_dt = getRtcDatetime()
+      print("NTP synced via", host, now_dt)
+      return now_dt
+    except Exception as e:
+      print("NTP attempt", attempt + 1, "failed on", host, ":", e)
+      time.sleep(2)
+  return None
 
 def persistEntries():
   global response, sgvDict
@@ -398,19 +446,21 @@ def printLocaltime(mode, secondsDiff, localtime=None, useLock=False, silent=Fals
       if not useLock and not drawScreenLock.locked():
         locked = drawScreenLock.acquire()
       if locked or useLock:
-        M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
-        M5.Display.setTextSize(CLOCK_SEC_TEXT_SIZE if SHOW_SECONDS else CLOCK_TEXT_SIZE)
-        w = M5.Display.textWidth(timeStr)
-        f = M5.Display.fontHeight()
-        # Visually center clock strictly above the top separator so it never covers the line
-        y = max(2, min(TOP_PANEL_BOTTOM_Y - f - 5, int((TOP_PANEL_BOTTOM_Y - f) / 2) + int(f * 0.03)))
-        # Always clear the full clock area strictly above the 5px separator
-        M5.Display.fillRect(0, 0, SCREEN_WIDTH - 170, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
-        printText(timeStr, int((SCREEN_WIDTH-w)/2), y, silent=silent)  
-        M5.Display.setTextSize(1)
-        if not useLock and locked:
-          drawScreenLock.release()
-      prevStr["timeStr"] = timeStr    
+        try:
+          M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
+          M5.Display.setTextSize(CLOCK_SEC_TEXT_SIZE if SHOW_SECONDS else CLOCK_TEXT_SIZE)
+          w = M5.Display.textWidth(timeStr)
+          f = M5.Display.fontHeight()
+          # Visually center clock strictly above the top separator so it never covers the line
+          y = max(2, min(TOP_PANEL_BOTTOM_Y - f - 5, int((TOP_PANEL_BOTTOM_Y - f) / 2) + int(f * 0.03)))
+          # Always clear the full clock area strictly above the 5px separator
+          M5.Display.fillRect(0, 0, SCREEN_WIDTH - 170, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
+          printText(timeStr, int((SCREEN_WIDTH-w)/2), y, silent=silent)  
+          prevStr["timeStr"] = timeStr
+        finally:
+          M5.Display.setTextSize(1)
+          if not useLock and locked:
+            drawScreenLock.release()
   except Exception as e:
     sys.print_exception(e)
     saveError(e)
@@ -429,49 +479,49 @@ def printBatteryLevel(useLock=False, silent=False):
         locked = drawScreenLock.acquire()
       
       if locked or useLock:
-        batteryLevelStr = f"{batteryLevel}%"
-        M5.Display.setFont(M5.Display.FONTS.DejaVu40)  
-        M5.Display.setTextSize(0.95)
-        w = M5.Display.textWidth(batteryLevelStr) 
-        fh = M5.Display.fontHeight()
-        y = TOP_PANEL_BOTTOM_Y - fh - 10
-        wo = M5.Display.textWidth("100%")
-        
-        # Dynamically center indicator to the current text width
-        bar_w = 24
-        x = int(SCREEN_WIDTH - w/2 - 20 - bar_w/2)
-        
-        # Clear generous fixed battery zone strictly above the 5px separator
-        leftmost_x = min(SCREEN_WIDTH - 165, int(SCREEN_WIDTH - wo - 36))
-        M5.Display.fillRect(leftmost_x, 0, SCREEN_WIDTH - leftmost_x, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
-
-        if batteryLevel <= 20: textcolor=RED
-        elif batteryLevel <= 50: textcolor=ORANGE
-        else: textcolor=DARKGREY 
-        printText(batteryLevelStr, SCREEN_WIDTH-w-20, y, font=M5.Display.FONTS.DejaVu40, textColor=textcolor, silent=silent)
-        
-        bar_top = 16
-        b = max(50, y - bar_top - 12)
-        nb = int(b/100*batteryLevel)
-        if batteryLevel <= 20: color=RED
-        elif batteryLevel <= 50: color=ORANGE
-        else: color=DARKGREEN
-        
-        # Draw frame if charging 
-        if isCharging and batteryLevel < 100:
-          M5.Display.drawRect(x-5, bar_top-5, bar_w+10, b+10, DARKGREY)
-          M5.Display.drawRect(x-4, bar_top-4, bar_w+8, b+8, DARKGREY)
+        try:
+          batteryLevelStr = f"{batteryLevel}%"
+          M5.Display.setFont(M5.Display.FONTS.DejaVu40)  
+          M5.Display.setTextSize(0.95)
+          w = M5.Display.textWidth(batteryLevelStr) 
+          fh = M5.Display.fontHeight()
+          y = TOP_PANEL_BOTTOM_Y - fh - 10
+          wo = M5.Display.textWidth("100%")
           
-        # Draw battery bar
-        M5.Display.fillRect(x, bar_top, bar_w, b, DARKGREY)
-        M5.Display.fillRect(x, bar_top+b-nb, bar_w, nb, color)
-        M5.Display.setTextSize(1)
-        
-        if not useLock and locked:
-          drawScreenLock.release()
-      
-      prevStr["batteryLevel"] = batteryLevel
-      prevStr["isCharging"] = isCharging
+          # Dynamically center indicator to the current text width
+          bar_w = 24
+          x = int(SCREEN_WIDTH - w/2 - 20 - bar_w/2)
+          
+          # Clear generous fixed battery zone strictly above the 5px separator
+          leftmost_x = min(SCREEN_WIDTH - 165, int(SCREEN_WIDTH - wo - 36))
+          M5.Display.fillRect(leftmost_x, 0, SCREEN_WIDTH - leftmost_x, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
+
+          if batteryLevel <= 20: textcolor=RED
+          elif batteryLevel <= 50: textcolor=ORANGE
+          else: textcolor=DARKGREY 
+          printText(batteryLevelStr, SCREEN_WIDTH-w-20, y, font=M5.Display.FONTS.DejaVu40, textColor=textcolor, silent=silent)
+          
+          bar_top = 16
+          b = max(50, y - bar_top - 12)
+          nb = int(b/100*batteryLevel)
+          if batteryLevel <= 20: color=RED
+          elif batteryLevel <= 50: color=ORANGE
+          else: color=DARKGREEN
+          
+          # Draw frame if charging 
+          if isCharging and batteryLevel < 100:
+            M5.Display.drawRect(x-5, bar_top-5, bar_w+10, b+10, DARKGREY)
+            M5.Display.drawRect(x-4, bar_top-4, bar_w+8, b+8, DARKGREY)
+            
+          # Draw battery bar
+          M5.Display.fillRect(x, bar_top, bar_w, b, DARKGREY)
+          M5.Display.fillRect(x, bar_top+b-nb, bar_w, nb, color)
+          prevStr["batteryLevel"] = batteryLevel
+          prevStr["isCharging"] = isCharging
+        finally:
+          M5.Display.setTextSize(1)
+          if not useLock and locked:
+            drawScreenLock.release()
   except Exception as e:
     sys.print_exception(e)
     saveError(e)
@@ -491,14 +541,15 @@ def readEnvValues():
   return t_str, p_str, h_str
 
 def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
-  global prevStr, mode, bottomPanelY, bottomPanelDirty, tempStr, pressureStr, humidityStr, stats1d, stats7d, MIN, MAX
+  global prevStr, mode, bottomPanelY, bottomPanelDirty, tempStr, pressureStr, humidityStr, statsCache, MIN, MAX
 
   current_mode = getBottomMode()
   if current_mode == "weather":
     tempStr, pressureStr, humidityStr = readEnvValues()
     stateKey = ("weather", tempStr, pressureStr, humidityStr)
   else:
-    data = stats7d if current_mode == "7d" else stats1d
+    interval = getBottomInterval()
+    data = statsCache.get(interval) if interval is not None else None
     readings = data.get("readings", 0) if isinstance(data, dict) else 0
     metrics = data.get("cgmMetrics") if isinstance(data, dict) else None
     if readings > 0 and isinstance(metrics, dict):
@@ -668,8 +719,8 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     
   locked = drawScreenLock.acquire()
 
-  if locked: 
-
+  if locked:
+   try:
     if firstRun:
       clear = True
 
@@ -728,11 +779,6 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
       rgbUnit.set_color(1, backgroundColor)
       rgbUnit.set_color(2, M5.Display.COLOR.BLACK)
 
-    if not noNetwork  and "ago" in newestEntry: 
-      dateStr = newestEntry['ago']
-    else:   
-      dateStr = sgvDateStr.replace("T", " ")[:-3] #remove seconds
-  
     if not tooOld and directionStr == 'DoubleUp' and sgv+20>=MAX and sgv<MAX: arrowColor = ORANGE
     elif not tooOld and directionStr == 'DoubleUp' and sgv>=MAX: arrowColor = RED
     elif not tooOld and directionStr == 'DoubleDown' and sgv-20<=MIN: arrowColor = RED
@@ -990,9 +1036,17 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     drawBottomPanel(useLock=True, noNetwork=noNetwork, forceClear=clear)
 
     if firstRun: firstRun = False
-
+    print("Printing screen finished in " + str((utime.time() - s)) + " secs ...")
+   finally:
+    try:
+      M5.Display.clearClipRect()
+    except Exception:
+      pass
+    try:
+      M5.Display.setTextSize(1, 1)
+    except Exception:
+      M5.Display.setTextSize(1)
     drawScreenLock.release()
-    print("Printing screen finished in " + str((utime.time() - s)) + " secs ...")  
   else:    
     print("Printing locked!")
 
@@ -1049,7 +1103,7 @@ def connectToWifi(printText = True):
   return False
 
 def fetchStatsInterval(interval, local_day):
-  global API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, stats1d, stats7d, lastStats1dFetch, lastStats7dFetch, lastStatsDay
+  global API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, statsCache, lastStatsFetch, lastStatsDay
   resp = None
   try:
     url = f"{API_ENDPOINT}/stats.json?action=stats&interval={interval}&cgmMetrics=true"
@@ -1065,16 +1119,10 @@ def fetchStatsInterval(interval, local_day):
       resp = None
       gc.collect()
       if isinstance(data, dict) and "error" not in data:
-        now_ts = utime.time()
-        if interval == 7:
-          stats7d = data
-          lastStats7dFetch = now_ts
-          saveStatsFile(STATS_7D_FILE, data)
-        else:
-          stats1d = data
-          lastStats1dFetch = now_ts
-          saveStatsFile(STATS_1D_FILE, data)
-        lastStatsDay = local_day
+        statsCache[interval] = data
+        lastStatsFetch[interval] = utime.time()
+        lastStatsDay[interval] = local_day
+        saveStatsFile(statsFilename(interval), data)
         return True
     else:
       print(f"Stats ({interval}d) status code: {resp.status_code}")
@@ -1086,13 +1134,37 @@ def fetchStatsInterval(interval, local_day):
       except: pass
   return False
 
+def sleepWithLocalRefresh(total_sec):
+  # Sleep without network calls; redraw freshness bar / age locally every minute
+  global wakeBackend, lastBackendHeartbeat, response, lastNoNetwork
+  end = utime.time() + total_sec
+  next_refresh = utime.time() + LOCAL_REFRESH_INTERVAL_SEC
+  while True:
+    now_ts = utime.time()
+    lastBackendHeartbeat = now_ts
+    if wakeBackend:
+      wakeBackend = False
+      return
+    if now_ts >= end:
+      return
+    if now_ts >= next_refresh:
+      next_refresh = now_ts + LOCAL_REFRESH_INTERVAL_SEC
+      try:
+        if response != None and len(response) > 0:
+          drawScreen(response[0], noNetwork=lastNoNetwork, clear=False)
+      except Exception as e:
+        sys.print_exception(e)
+        saveError(e)
+    time.sleep(1)
+
 def backendMonitor():
-  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password, stats1d, stats7d, lastStats1dFetch, lastStats7dFetch, lastStatsDay
+  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password, statsCache, lastStatsFetch, lastStatsDay, lastNtpSync, lastBackendHeartbeat
   lastid = -1
   last_entry_time = -1
   retry_count = 0
   
   while True:
+    lastBackendHeartbeat = utime.time()
     try:
       # Check and reconnect WiFi if needed
       if not network.WLAN(network.STA_IF).isconnected():
@@ -1105,20 +1177,26 @@ def backendMonitor():
       printTime((utime.time() - startTime), prefix="Uptime is")
       s = utime.time()
 
+      # Daily NTP re-sync to prevent long-term RTC clock drift
+      if (s - lastNtpSync) >= NTP_RESYNC_INTERVAL_SEC:
+        if syncNtpTime(max_attempts=3) is not None:
+          lastNtpSync = utime.time()
+
       # Calculate time relative to the last known SGV reading
       now_datetime = getRtcDatetime()
       now = utime.mktime((now_datetime[0], now_datetime[1], now_datetime[2], now_datetime[3], now_datetime[4], now_datetime[5], 0, 0)) + secondsDiff
       local_day = utime.localtime(now)[:3]
-      day_changed = (lastStatsDay is not None and local_day != lastStatsDay)
       diff = max(0, now - last_entry_time) if last_entry_time > 0 else 0
       time_until_target = EXPECTED_INTERVAL_SEC - diff
 
       # Target window: if near 5-minute expected arrival (~5s before) or reading is overdue
       in_arrival_window = (lastid != -1 and (time_until_target <= LEAD_TIME_SEC or diff >= EXPECTED_INTERVAL_SEC))
 
-      active_interval = 7 if getBottomMode() == "7d" else 1
-      active_stats = stats7d if active_interval == 7 else stats1d
-      need_all = (lastid == -1 or in_arrival_window or day_changed or active_stats is None)
+      active_interval = getBottomInterval() or 1
+      active_stats = statsCache.get(active_interval)
+      active_day_changed = (lastStatsDay.get(active_interval) is not None and local_day != lastStatsDay.get(active_interval))
+      active_stale = (utime.time() - lastStatsFetch.get(active_interval, 0)) >= STATS_REFRESH_INTERVALS.get(active_interval, 3600)
+      need_all = (lastid == -1 or in_arrival_window or active_day_changed or active_stats is None or active_stale)
 
       if in_arrival_window:
         current_timeout_sec = TARGET_TIMEOUT_SEC if retry_count == 0 else 15
@@ -1152,16 +1230,10 @@ def backendMonitor():
           entries_list = raw_response.get("entries")
           new_stats = raw_response.get("stats")
           if isinstance(new_stats, dict) and "error" not in new_stats:
-            now_ts = utime.time()
-            if active_interval == 7:
-              stats7d = new_stats
-              lastStats7dFetch = now_ts
-              saveStatsFile(STATS_7D_FILE, new_stats)
-            else:
-              stats1d = new_stats
-              lastStats1dFetch = now_ts
-              saveStatsFile(STATS_1D_FILE, new_stats)
-            lastStatsDay = local_day
+            statsCache[active_interval] = new_stats
+            lastStatsFetch[active_interval] = utime.time()
+            lastStatsDay[active_interval] = local_day
+            saveStatsFile(statsFilename(active_interval), new_stats)
         else:
           entries_list = raw_response
         
@@ -1183,19 +1255,27 @@ def backendMonitor():
             sgvDiff = 0
             if len(response) > 1: sgvDiff = sgv - response[1]["sgv"]
             print("Sgv diff from previous read:", sgvDiff)
-            _thread.start_new_thread(persistEntries, ())
+            try:
+              persistEntries()
+            except Exception as pe:
+              sys.print_exception(pe)
+              saveError(pe)
             
           drawScreen(response[0], clear=False)
+          lastBackendHeartbeat = utime.time()
 
-          # Keep the secondary stats interval (7d or 1d) warm for instant tap switching
+          # Lazily keep inactive stats intervals (1d/7d/30d/90d) warm (at most one per tick)
           now_ts = utime.time()
-          other_interval = 1 if active_interval == 7 else 7
-          other_stats = stats1d if other_interval == 1 else stats7d
-          other_last_fetch = lastStats1dFetch if other_interval == 1 else lastStats7dFetch
-          if other_stats is None or day_changed or (now_ts - other_last_fetch) >= STATS_REFRESH_INTERVAL_SEC:
-            if fetchStatsInterval(other_interval, local_day):
-              if getBottomMode() == f"{other_interval}d":
-                drawBottomPanel(useLock=False, noNetwork=False)
+          for iv in STATS_INTERVALS:
+            if iv == active_interval:
+              continue
+            iv_day_changed = (lastStatsDay.get(iv) is not None and local_day != lastStatsDay.get(iv))
+            iv_stale = (now_ts - lastStatsFetch.get(iv, 0)) >= STATS_REFRESH_INTERVALS.get(iv, 3600)
+            if statsCache.get(iv) is None or iv_day_changed or iv_stale:
+              if fetchStatsInterval(iv, local_day):
+                if getBottomMode() == f"{iv}d":
+                  drawBottomPanel(useLock=False, noNetwork=False)
+              break
           
           # Compute next sleep duration based on time until next 5-minute SGV reading
           now_datetime = getRtcDatetime()
@@ -1204,22 +1284,21 @@ def backendMonitor():
           time_until_target = EXPECTED_INTERVAL_SEC - diff
           
           if is_new_entry:
-            sleep_time = POLL_INTERVAL_SEC
+            sleep_time = max(5, time_until_target - LEAD_TIME_SEC)
           elif time_until_target <= 0:
             # Overdue reading, short pause before re-checking
             sleep_time = 10
-          elif time_until_target <= (POLL_INTERVAL_SEC + LEAD_TIME_SEC):
-            # Wake up right before the expected reading arrives
-            sleep_time = max(5, time_until_target - LEAD_TIME_SEC)
           else:
-            # Normal 1-minute dateStr interval
-            elapsed = utime.time() - s
-            sleep_time = max(5, POLL_INTERVAL_SEC - elapsed)
+            # Sleep (no network) until just before the next expected reading
+            sleep_time = max(5, time_until_target - LEAD_TIME_SEC)
+          sleep_time = min(sleep_time, EXPECTED_INTERVAL_SEC)
             
-          print(f"Next check in {sleep_time}s (next SGV in ~{time_until_target}s)...")
-          time.sleep(sleep_time)
+          print(f"Next backend call in {sleep_time}s (next SGV in ~{time_until_target}s)...")
+          lastBackendHeartbeat = utime.time()
+          sleepWithLocalRefresh(sleep_time)
         else:
-          time.sleep(POLL_INTERVAL_SEC)
+          lastBackendHeartbeat = utime.time()
+          sleepWithLocalRefresh(POLL_INTERVAL_SEC)
       else:
         raise ValueError("Backend response error code " + str(backendResponse.status_code))   
         
@@ -1254,6 +1333,7 @@ def backendMonitor():
         nic.active(True)
         retry_count = 0 
         
+      lastBackendHeartbeat = utime.time()
       time.sleep(wait_time)
     print("---------------------------")
 
@@ -1272,20 +1352,20 @@ def emergencyMonitor():
   set_colorIndex = 1
   
   while True:
-    #print('Emergency monitor checking status')
+   try:
     if emergency:
       batteryLevel = getBatteryLevel()
-      sgv = response[0]['sgv']
+      sgv = response[0]['sgv'] if (response and len(response) > 0 and isinstance(response[0], dict) and 'sgv' in response[0]) else None
       if batteryLevel < 10:
         print('Low battery level ' + str(batteryLevel) + "%!!!")
-      elif sgv > EMERGENCY_MAX or sgv <= EMERGENCY_MIN:
+      elif sgv is not None and (sgv > EMERGENCY_MAX or sgv <= EMERGENCY_MIN):
         print('Emergency glucose level ' + str(sgv) + '!!!')
       else:
         print('SGV data is older than ' + str(OLD_DATA_EMERGENCY) + ' minutes!!!')  
       
       if rgbUnit != None:
         beepColor = RED
-        if sgv > EMERGENCY_MAX: beepColor = ORANGE  
+        if sgv is not None and sgv > EMERGENCY_MAX: beepColor = ORANGE  
         setEmergencyrgbUnitColor(set_colorIndex, beepColor)
         set_colorIndex += 1
         if set_colorIndex > 2: set_colorIndex = 0 
@@ -1306,11 +1386,14 @@ def emergencyMonitor():
         M5.Power.setLed(0)
       print("beeperExecuted=" + str(beeperExecuted) + ", useBeeper=" + str(useBeeper))              
     else:
-      #print('No Emergency')
       beeperExecuted = False
       useBeeper = False
       set_colorIndex = 0
       time.sleep(1)
+   except Exception as e:
+    sys.print_exception(e)
+    saveError(e)
+    time.sleep(1)
 
 def accelCallback(t):
   global mode, response, config
@@ -1333,10 +1416,15 @@ start_x = 0
 start_y = 0
 last_x = 0
 last_y = 0
+hold_frames = 0
+did_hold_ramp = False
 touch_handled_emergency = False
 
+def _isCornerTouch(x, y):
+    return (x < 30 and y < 30) or (x > SCREEN_WIDTH - 30 and y > SCREEN_HEIGHT - 30)
+
 def touchPadCallback(t):
-    global was_pressed, start_x, start_y, last_x, last_y, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun
+    global was_pressed, start_x, start_y, last_x, last_y, hold_frames, did_hold_ramp, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun, config
     
     M5.update()
     
@@ -1353,14 +1441,25 @@ def touchPadCallback(t):
             was_pressed = True
             start_x = curr_x
             start_y = curr_y
+            hold_frames = 0
+            did_hold_ramp = False
             touch_handled_emergency = emergency
             print("Touch Start:", start_x, start_y)
+            if emergency:
+                onTouchTap()
+        else:
+            hold_frames += 1
+            # Smooth brightness ramp only on steady hold in upper non-corner screen
+            if (not touch_handled_emergency and start_y < bottomPanelY
+                and not _isCornerTouch(start_x, start_y)
+                and hold_frames >= 4
+                and abs(curr_x - start_x) < 40 and abs(curr_y - start_y) < 40):
+                onTouchTap(smooth=True)
+                did_hold_ramp = True
             
         # Continuously update the "last known" position while dragging
         last_x = curr_x
         last_y = curr_y
-        if emergency or start_y < bottomPanelY:
-            onTouchTap()
 
     # === STATE 2: RELEASED (Gesture End) ===
     elif count == 0 and was_pressed:
@@ -1389,7 +1488,7 @@ def touchPadCallback(t):
             if touch_handled_emergency:
                touch_handled_emergency = False
                print("--- TAP (Emergency Silenced) ---")
-            elif (last_x < 30 and last_y < 30) or (last_x > SCREEN_WIDTH-30 and last_y > SCREEN_HEIGHT-30):
+            elif _isCornerTouch(last_x, last_y):
                SHOW_SECONDS = not SHOW_SECONDS
                print("--- TAP (Show Seconds " + str(SHOW_SECONDS) + ") ---")
             elif start_y >= bottomPanelY and last_y >= bottomPanelY:
@@ -1397,28 +1496,45 @@ def touchPadCallback(t):
                print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
                if not firstRun:
                   drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
+            elif did_hold_ramp:
+               did_hold_ramp = False
+               ap.saveConfigFile(config)
+               print("--- HOLD RELEASE (Brightness Saved) ---")
             else:
                print("--- TAP (No Swipe) ---")
                onTouchTap(saveConfig=True)
 
 
 def localtimeCallback(t):
-  global shuttingDown, mode, secondsDiff, firstRun, bottomPanelDirty, lastNoNetwork
+  global shuttingDown, mode, secondsDiff, firstRun, bottomPanelDirty, lastNoNetwork, lastBackendHeartbeat
   if not shuttingDown:
+    if lastBackendHeartbeat > 0 and (utime.time() - lastBackendHeartbeat) > BACKEND_STALL_TIMEOUT_SEC:
+      print("Backend stalled for >" + str(BACKEND_STALL_TIMEOUT_SEC) + "s! Rebooting...")
+      shuttingDown = True
+      machine.reset()
+      return
     printLocaltime(mode, secondsDiff, silent=True, firstRun=firstRun)
     printBatteryLevel(useLock=False, silent=True)
     if bottomPanelDirty and not firstRun:
       drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
 
-def onTouchTap(saveConfig=False):
+def onTouchTap(saveConfig=False, smooth=False):
   global emergency, emergencyPause
   if emergency:
     emergency = False
     emergencyPause = utime.time() + EMERGENCY_PAUSE_INTERVAL
   else:   
     global brightness, config
-    brightness += 4
-    if brightness > 255: brightness = 1
+    if smooth:
+      brightness += 8
+      if brightness > 255: brightness = 1
+    else:
+      next_level = BRIGHTNESS_LEVELS[0]
+      for lvl in BRIGHTNESS_LEVELS:
+        if lvl > brightness:
+          next_level = lvl
+          break
+      brightness = next_level
     M5.Widgets.setBrightness(brightness)
     config["brightness"] = brightness
     print("Setting brightness " + str(brightness))
@@ -1499,16 +1615,16 @@ try:
    pressureStr = "%.0f" % envUnit.read_pressure()
    humidityStr = "%.0f" % envUnit.read_humidity()
    print('Temperature:', tempStr)
-   print('Humidity:', pressureStr)
-   print('Pressure:', humidityStr) 
+   print('Pressure:', pressureStr)
+   print('Humidity:', humidityStr) 
 except Exception as e:
    print('Weather Monitoring Unit not found')
    sys.print_exception(e)
 
 if envUnit != None:
-   bottomModes = ["weather", "7d", "1d"]
+   bottomModes = ["weather", "1d", "7d", "30d", "90d"]
 else:
-   bottomModes = ["7d", "1d"]
+   bottomModes = ["1d", "7d", "30d", "90d"]
 bottomModeIdx = 0
 print('Bottom panel modes:', bottomModes, 'default:', getBottomMode())
 
@@ -1588,6 +1704,8 @@ else:
      WDT(timeout=1000)
      shuttingDown = True
      printCenteredText("Restarting...", mode, backgroundColor=RED, clear=True)
+     while True:
+       time.sleep(0.5)
 
 # from here code runs only if application is properly configured
 
@@ -1597,23 +1715,16 @@ try:
     time.sleep(10)
     machine.reset()
 
-  time_server = 'pool.ntp.org'
-  printCenteredText("Setting time...", mode, backgroundColor=DARKGREY) 
-  print('Connecting time server ' + time_server)
-  now_datetime = None
-  while now_datetime is None:
-    try:
-      print(".", end="")
-      #TODO use 0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org, 3.pool.ntp.org
-      ntptime.host = "pool.ntp.org" 
-      ntptime.settime()
-      now_datetime = getRtcDatetime()
-      startTime = utime.time()
-    except Exception as e:
-      sys.print_exception(e)
-      #saveError(e)
-      time.sleep(2)
-  print("\nCurrent UTC datetime " +  str(now_datetime))
+  printCenteredText("Setting time...", mode, backgroundColor=DARKGREY)
+  print('Connecting NTP pools...')
+  now_datetime = syncNtpTime(max_attempts=15)
+  if now_datetime is None:
+    printCenteredText("NTP failed! Restarting...", mode, backgroundColor=RED, clear=True)
+    time.sleep(5)
+    machine.reset()
+  startTime = utime.time()
+  lastNtpSync = startTime
+  print("\nCurrent UTC datetime " + str(now_datetime))
 
   printCenteredText("Loading data...", mode, backgroundColor=DARKGREY) 
 
@@ -1621,9 +1732,9 @@ try:
   dictLen = len(sgvDict)
   print("Loaded " + str(dictLen) + " sgv entries")
 
-  stats7d = readStatsFile(STATS_7D_FILE)
-  stats1d = readStatsFile(STATS_1D_FILE)
-  print("Loaded cached stats (7d=" + str(stats7d != None) + ", 1d=" + str(stats1d != None) + ")")
+  for _iv in STATS_INTERVALS:
+    statsCache[_iv] = readStatsFile(statsFilename(_iv))
+  print("Loaded cached stats:", {f"{k}d": (statsCache[k] != None) for k in STATS_INTERVALS})
 
   localtimeTimer = machine.Timer(2)
   localtimeTimer.init(period=1000, callback=localtimeCallback)

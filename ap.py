@@ -11,11 +11,17 @@ import sys
 import os
 import machine
 import ubinascii
+try:
+  import _thread
+  _config_lock = _thread.allocate_lock()
+except Exception:
+  _config_lock = None
 
 SSID = 'AP-M5DiabConf'
 PASSWORD = '123456789'
 CONFIG = 'config'
 CONFIG_FILE = 'config.json'
+INT_FIELDS = ('min', 'max', 'emergencyMin', 'emergencyMax', 'beeper', 'oldData', 'oldDataEmergenc', 'brightness', 'screen-mode', 'config')
 
 DEFAULT_CONFIG = {
     "config": 0,
@@ -69,6 +75,8 @@ def decode_val(val):
     return val
 
 def saveConfigFile(config):
+  if _config_lock is not None:
+    _config_lock.acquire()
   try:
     encoded_config = ujson.loads(ujson.dumps(config))
     
@@ -80,11 +88,26 @@ def saveConfigFile(config):
         if "password" in entry:
           entry["password"] = encode_val(entry["password"])
 
-    with open(CONFIG_FILE, 'w') as confFile:
-      ujson.dump(encoded_config, confFile) 
+    tmp_file = CONFIG_FILE + '.tmp'
+    with open(tmp_file, 'w') as confFile:
+      ujson.dump(encoded_config, confFile)
+    try:
+      os.rename(tmp_file, CONFIG_FILE)
+    except OSError:
+      try:
+        os.remove(CONFIG_FILE)
+      except OSError:
+        pass
+      os.rename(tmp_file, CONFIG_FILE)
     print("Successfully saved config file")
   except Exception as e:
-    sys.print_exception(e) 
+    sys.print_exception(e)
+  finally:
+    if _config_lock is not None:
+      _config_lock.release()
+
+def _default_config_copy():
+  return ujson.loads(ujson.dumps(DEFAULT_CONFIG))
 
 def readConfigFile():
   try:
@@ -93,11 +116,13 @@ def readConfigFile():
       with open(CONFIG_FILE, 'r') as confFile:
          config = ujson.loads(confFile.read())
     else:
-      return DEFAULT_CONFIG
+      return _default_config_copy()
 
     if "api-token" in config:
       config["api-token"] = decode_val(config["api-token"])
       
+    if "wifi" not in config or not isinstance(config["wifi"], list):
+      config["wifi"] = []
     for entry in config["wifi"]:
       if "password" in entry:
         entry["password"] = decode_val(entry["password"])
@@ -105,7 +130,7 @@ def readConfigFile():
     return config
   except Exception as e:
     sys.print_exception(e) 
-    return DEFAULT_CONFIG    
+    return _default_config_copy()
 
 def randstr(length=20):
   source = 'abcdefghijklmnopqrstuvwxyz1234567890'
@@ -156,6 +181,7 @@ def unquote(string):
     if isinstance(string, str):
         string = string.encode('utf-8')
 
+    string = string.replace(b'+', b' ')
     bits = string.split(b'%')
     if len(bits) == 1:
         return string
@@ -166,13 +192,83 @@ def unquote(string):
 
     for item in bits[1:]:
         try:
-            append(int(item[:2], 16))
-            extend(item[2:])
-        except KeyError:
-            append(b'%')
+            if len(item) >= 2:
+                append(int(item[:2], 16))
+                extend(item[2:])
+            else:
+                extend(b'%')
+                extend(item)
+        except ValueError:
+            extend(b'%')
             extend(item)
 
     return bytes(res)
+
+def _read_http_request(conn, max_bytes=8192):
+    try:
+        conn.settimeout(3)
+    except Exception:
+        pass
+    data = b''
+    header_end = -1
+    content_length = 0
+    while len(data) < max_bytes:
+        try:
+            chunk = conn.recv(1024)
+        except Exception:
+            break
+        if not chunk:
+            break
+        data += chunk
+        if header_end == -1:
+            header_end = data.find(b'\r\n\r\n')
+            if header_end != -1:
+                headers_str = data[:header_end].decode('utf-8', 'ignore')
+                for line in headers_str.split('\r\n')[1:]:
+                    if line.lower().startswith('content-length:'):
+                        try:
+                            content_length = int(line.split(':', 1)[1].strip())
+                        except ValueError:
+                            content_length = 0
+                        break
+        if header_end != -1:
+            body_len = len(data) - (header_end + 4)
+            if body_len >= content_length:
+                break
+    return data
+
+def parse_form_body(body_str):
+    entries = body_str.split('&') if body_str else []
+    wifi_ssids = []
+    wifi_passwords = []
+    config = {}
+
+    for entry in entries:
+        if '=' not in entry:
+            continue
+        k, v = entry.split('=', 1)
+        key = unquote(k).decode('utf-8', 'ignore')
+        value = unquote(v).decode('utf-8', 'ignore')
+        if key == 'ssid':
+            wifi_ssids.append(value)
+        elif key == 'wifi_password':
+            wifi_passwords.append(value)
+        else:
+            if key in INT_FIELDS:
+                try:
+                    value = int(value)
+                except ValueError:
+                    pass
+            config[key] = value
+
+    config["wifi"] = []
+    for i in range(len(wifi_ssids)):
+        if wifi_ssids[i]:
+            config["wifi"].append({
+                "ssid": wifi_ssids[i],
+                "password": wifi_passwords[i] if i < len(wifi_passwords) else ""
+            })
+    return config
 
 def open_access_point(successCallback):
 
@@ -201,61 +297,40 @@ def open_access_point(successCallback):
   while True:
     conn, addr = s.accept()
     print('Got a connection from %s' % str(addr))
-    request = conn.recv(1024)
-    contentStr = request.decode()
-    print('Content = %s' % contentStr)
-    splittedRequest = contentStr.split()
-    if not splittedRequest:
-        conn.close()
-        continue
-    #rmethod = splittedRequest[0]
-    rurl = splittedRequest[1]
-  
-    conn.send('HTTP/1.1 200 OK\n')
-    conn.send('Content-Type: text/html\n')
-    conn.send('Connection: close\n\n')
+    try:
+      request = _read_http_request(conn)
+      contentStr = request.decode('utf-8', 'ignore')
+      splittedRequest = contentStr.split()
+      if len(splittedRequest) < 2:
+          continue
+      rmethod = splittedRequest[0]
+      rurl = splittedRequest[1]
+      print('HTTP %s %s' % (rmethod, rurl))
+    
+      conn.send('HTTP/1.1 200 OK\r\n')
+      conn.send('Content-Type: text/html\r\n')
+      conn.send('Connection: close\r\n\r\n')
 
-    if rurl.find("/config") != -1:
-      splittedRequest = contentStr.split('\r\n')
-      configParams = splittedRequest[len(splittedRequest)-1]
-      print('Config params: ' + configParams) 
-      entries = configParams.split('&') 
-      
-      wifi_ssids = []
-      wifi_passwords = []
-      config = {}
-      
-      for entry in entries:
-        parts = entry.split('=')
-        if len(parts) != 2: continue
-        k = parts[0]
-        v = parts[1]
-        value = unquote(v).decode()
-        if k == 'ssid':
-            if value: wifi_ssids.append(value)
-        elif k == 'wifi_password':
-            wifi_passwords.append(value)
-        else:
-            if value.isdigit(): value = int(value) 
-            config[k] = value
+      if rurl.find("/config") != -1:
+        body_sep = contentStr.find('\r\n\r\n')
+        configParams = contentStr[body_sep + 4:] if body_sep != -1 else ''
+        config = parse_form_body(configParams)
+        for k in config:
+          if k not in ('api-token', 'wifi'):
             print("Saved config parameter " + k)
-            
-      config["wifi"] = []
-      for i in range(len(wifi_ssids)):
-          config["wifi"].append({
-              "ssid": wifi_ssids[i],
-              "password": wifi_passwords[i] if i < len(wifi_passwords) else ""
-          })
-          print("Saved wifi: " + wifi_ssids[i])
-          
-      config[CONFIG] = 1
-      config["brightness"] = 1
-      config["screen-mode"] = 0
-      saveConfigFile(config)   
-      
-      successCallback()
-      conn.send(successHtml)   
-    else: 
-      conn.send(configHtml)
-      
-    conn.close()
+        for w in config.get("wifi", []):
+          print("Saved wifi: " + w["ssid"])
+
+        config[CONFIG] = 1
+        config["brightness"] = 1
+        config["screen-mode"] = 0
+        saveConfigFile(config)   
+        
+        successCallback()
+        conn.send(successHtml)   
+      else: 
+        conn.send(configHtml)
+    except Exception as e:
+      sys.print_exception(e)
+    finally:
+      conn.close()
