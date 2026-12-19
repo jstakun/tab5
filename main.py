@@ -32,7 +32,9 @@ RESPONSE_FILE = 'response.json'
 STATS_1D_FILE = 'stats1d.json'
 STATS_7D_FILE = 'stats7d.json'
 STATS_REFRESH_INTERVAL_SEC = 900 # Refresh secondary stats interval every 15 minutes
-BOTTOM_PANEL_DEFAULT_Y = 547
+TOP_PANEL_BOTTOM_Y = 204
+BOTTOM_PANEL_DEFAULT_Y = 552
+SEPARATOR_THICKNESS = 5
 POLL_INTERVAL_SEC = 60 # 1-minute interval for dateStr refresh
 REQUEST_TIMEOUT_SEC = 10 # Fast HTTP request timeout for dateStr refresh
 EXPECTED_INTERVAL_SEC = 300 # Expected SGV reading arrival interval (5 minutes)
@@ -51,16 +53,22 @@ MUCH_TOO_OLD_DATA = 70 #mins
 #M5.Display.COLOR
 #Decimal = (Red × 65536) + (Green × 256) + Blue
 DARKGREY = 8421504 # 128 × 65536 + 128 × 256 + 128  
+SEPARATOR_GREY = 6316128 # 96 × 65536 + 96 × 256 + 96 (solid medium grey 5px bar)
 ORANGE = 10050560 # 153 × 65536 + 92 × 256 + 0
 RED = 8388608 # 128 x 65536 + 0 × 256 + 0
 DARKGREEN = 16384 # 0 x 65536 + 64 x 256 + 0
-VERY_LOW_RED = 11796480 # 180 × 65536 + 0 × 256 + 0
-VERY_HIGH_ORANGE = 11812864 # 180 × 65536 + 64 × 256 + 0
-TRACK_GREY = 2631720 # 40 × 65536 + 40 × 256 + 40
 
 drawScreenLock = _thread.allocate_lock()
 
 prevStr = {}
+FONT72_SCALE = 1.0
+CLOCK_TEXT_SIZE = 2.6
+CLOCK_SEC_TEXT_SIZE = 2.2
+SGV_TEXT_SIZE = 4.6
+SGV_TEXT_SIZE_Y = 5.5
+SGV_UNIT_SIZE = 1.1
+DIFF_TEXT_SIZE = 2.0
+BOTTOM_VAL_SIZE = 2.15
 stats1d = None
 stats7d = None
 lastStats1dFetch = 0
@@ -263,8 +271,15 @@ def printCenteredText(msg, mode, font=M5.Display.FONTS.DejaVu72, backgroundColor
     M5.Display.clear(backgroundColor)
         
   M5.Display.setFont(font)
+  if font == M5.Display.FONTS.DejaVu72:
+    M5.Display.setTextSize(FONT72_SCALE)
+  else:
+    M5.Display.setTextSize(1)
     
-  M5.Display.setTextColor(textColor, backgroundColor)
+  if backgroundColor is None:
+    M5.Display.setTextColor(textColor)
+  else:
+    M5.Display.setTextColor(textColor, backgroundColor)
     
   w = M5.Display.textWidth(msg)
   f = M5.Display.fontHeight()
@@ -272,6 +287,7 @@ def printCenteredText(msg, mode, font=M5.Display.FONTS.DejaVu72, backgroundColor
   y = int((SCREEN_HEIGHT-f)/2)
 
   M5.Display.drawString(msg, x, y)
+  M5.Display.setTextSize(1)
 
 def printText(msg, x, y, font=None, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY, rotate=-1, silent=False):
   if rotate > 0:
@@ -282,7 +298,10 @@ def printText(msg, x, y, font=None, backgroundColor=M5.Display.COLOR.BLACK, text
 
   #TODO set different text color depending on screen brightness  
     
-  M5.Display.setTextColor(textColor, backgroundColor)
+  if backgroundColor is None:
+    M5.Display.setTextColor(textColor)
+  else:
+    M5.Display.setTextColor(textColor, backgroundColor)
     
   M5.Display.drawString(msg, x, y)
   
@@ -360,6 +379,9 @@ def drawArrow(cx, cy, radius=60, angle_degrees=0, color=DARKGREY, is_double=Fals
         M5.Lcd.fillTriangle(s1[0], s1[1], s2[0], s2[1], s3[0], s3[1], color)
         M5.Lcd.fillTriangle(s1[0], s1[1], s3[0], s3[1], s4[0], s4[1], color)
 
+def drawSeparatorLine(y_pos):
+  M5.Display.fillRect(20, y_pos - int(SEPARATOR_THICKNESS / 2), SCREEN_WIDTH - 40, SEPARATOR_THICKNESS, SEPARATOR_GREY)
+
 def printLocaltime(mode, secondsDiff, localtime=None, useLock=False, silent=False, firstRun=False):
   global prevStr
   try: 
@@ -377,13 +399,13 @@ def printLocaltime(mode, secondsDiff, localtime=None, useLock=False, silent=Fals
         locked = drawScreenLock.acquire()
       if locked or useLock:
         M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
-        M5.Display.setTextSize(3)
+        M5.Display.setTextSize(CLOCK_SEC_TEXT_SIZE if SHOW_SECONDS else CLOCK_TEXT_SIZE)
         w = M5.Display.textWidth(timeStr)
-        y = 15
-        if "timeStr" in prevStr and len(prevStr["timeStr"]) > len(timeStr):
-          f = M5.Display.fontHeight()
-          wp = M5.Display.textWidth("00:00:00")
-          M5.Display.fillRect(int((SCREEN_WIDTH-wp)/2), y, wp, f, M5.Display.COLOR.BLACK)
+        f = M5.Display.fontHeight()
+        # Visually center clock strictly above the top separator so it never covers the line
+        y = max(2, min(TOP_PANEL_BOTTOM_Y - f - 5, int((TOP_PANEL_BOTTOM_Y - f) / 2) + int(f * 0.03)))
+        # Always clear the full clock area strictly above the 5px separator
+        M5.Display.fillRect(0, 0, SCREEN_WIDTH - 170, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
         printText(timeStr, int((SCREEN_WIDTH-w)/2), y, silent=silent)  
         M5.Display.setTextSize(1)
         if not useLock and locked:
@@ -409,25 +431,27 @@ def printBatteryLevel(useLock=False, silent=False):
       if locked or useLock:
         batteryLevelStr = f"{batteryLevel}%"
         M5.Display.setFont(M5.Display.FONTS.DejaVu40)  
-        M5.Display.setTextSize(1)
+        M5.Display.setTextSize(0.95)
         w = M5.Display.textWidth(batteryLevelStr) 
         fh = M5.Display.fontHeight()
-        y = 170
+        y = TOP_PANEL_BOTTOM_Y - fh - 10
         wo = M5.Display.textWidth("100%")
         
         # Dynamically center indicator to the current text width
-        x = int(SCREEN_WIDTH - w/2 - 20 - 25/2)
+        bar_w = 24
+        x = int(SCREEN_WIDTH - w/2 - 20 - bar_w/2)
         
-        # Comprehensive clear: cover max possible area where text or indicator could be
-        leftmost_x = int(SCREEN_WIDTH - wo - 20 - 10) # 10 is margin for frame
-        M5.Display.fillRect(leftmost_x, 15, SCREEN_WIDTH - leftmost_x, y+fh-15+5, M5.Display.COLOR.BLACK)
+        # Clear generous fixed battery zone strictly above the 5px separator
+        leftmost_x = min(SCREEN_WIDTH - 165, int(SCREEN_WIDTH - wo - 36))
+        M5.Display.fillRect(leftmost_x, 0, SCREEN_WIDTH - leftmost_x, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
 
         if batteryLevel <= 20: textcolor=RED
         elif batteryLevel <= 50: textcolor=ORANGE
         else: textcolor=DARKGREY 
         printText(batteryLevelStr, SCREEN_WIDTH-w-20, y, font=M5.Display.FONTS.DejaVu40, textColor=textcolor, silent=silent)
         
-        b = y-40
+        bar_top = 16
+        b = max(50, y - bar_top - 12)
         nb = int(b/100*batteryLevel)
         if batteryLevel <= 20: color=RED
         elif batteryLevel <= 50: color=ORANGE
@@ -435,16 +459,13 @@ def printBatteryLevel(useLock=False, silent=False):
         
         # Draw frame if charging 
         if isCharging and batteryLevel < 100:
-          M5.Display.drawRect(x-5, 20-5, 25+10, b+10, DARKGREY)
-          M5.Display.drawRect(x-4, 20-4, 25+8, b+8, DARKGREY)
-        else:
-          # Clear frame area (redundant due to fillRect BLACK, but safe)
-          M5.Display.drawRect(x-5, 20-5, 25+10, b+10, M5.Display.COLOR.BLACK)
-          M5.Display.drawRect(x-4, 20-4, 25+8, b+8, M5.Display.COLOR.BLACK)
+          M5.Display.drawRect(x-5, bar_top-5, bar_w+10, b+10, DARKGREY)
+          M5.Display.drawRect(x-4, bar_top-4, bar_w+8, b+8, DARKGREY)
           
-        # Draw battery bar (width 25)
-        M5.Display.fillRect(x, 20, 25, b, DARKGREY)
-        M5.Display.fillRect(x, 20+b-nb, 25, nb, color)
+        # Draw battery bar
+        M5.Display.fillRect(x, bar_top, bar_w, b, DARKGREY)
+        M5.Display.fillRect(x, bar_top+b-nb, bar_w, nb, color)
+        M5.Display.setTextSize(1)
         
         if not useLock and locked:
           drawScreenLock.release()
@@ -468,56 +489,6 @@ def readEnvValues():
   except Exception as e:
     sys.print_exception(e)
   return t_str, p_str, h_str
-
-def drawTirDividerBar(y_line, stats_data, noNetwork=False):
-  bar_x = 10
-  bar_w = SCREEN_WIDTH - 20
-  bar_h = 10
-  bar_y = y_line - 4
-
-  readings = stats_data.get("readings", 0) if isinstance(stats_data, dict) else 0
-  metrics = stats_data.get("cgmMetrics") if isinstance(stats_data, dict) else None
-  if readings <= 0 or not isinstance(metrics, dict):
-    M5.Display.drawLine(10, y_line, SCREEN_WIDTH - 10, y_line, DARKGREY)
-    return
-
-  vlow = metrics.get("veryLowCount", 0) or 0
-  below = metrics.get("belowRangeCount", 0) or 0
-  low_only = max(0, below - vlow)
-  in_rng = metrics.get("inRangeCount", 0) or 0
-  vhigh = metrics.get("veryHighCount", 0) or 0
-  above = metrics.get("aboveRangeCount", 0) or 0
-  high_only = max(0, above - vhigh)
-
-  segments = [
-    (vlow, DARKGREY if noNetwork else VERY_LOW_RED),
-    (low_only, DARKGREY if noNetwork else RED),
-    (in_rng, DARKGREY if noNetwork else DARKGREEN),
-    (high_only, DARKGREY if noNetwork else ORANGE),
-    (vhigh, DARKGREY if noNetwork else VERY_HIGH_ORANGE),
-  ]
-  non_zero = [(c, col) for (c, col) in segments if c > 0]
-  if not non_zero:
-    M5.Display.drawLine(10, y_line, SCREEN_WIDTH - 10, y_line, DARKGREY)
-    return
-
-  M5.Display.fillRect(bar_x, bar_y, bar_w, bar_h, TRACK_GREY)
-  cur_x = bar_x
-  for idx, (cnt, col) in enumerate(non_zero):
-    if idx == len(non_zero) - 1:
-      seg_w = (bar_x + bar_w) - cur_x
-    else:
-      seg_w = max(4, int(round(bar_w * cnt / readings)))
-      if cur_x + seg_w > bar_x + bar_w:
-        seg_w = (bar_x + bar_w) - cur_x
-    if seg_w > 0:
-      draw_w = seg_w - (2 if idx < len(non_zero) - 1 and seg_w > 6 else 0)
-      M5.Display.fillRect(cur_x, bar_y, draw_w, bar_h, col)
-      cur_x += seg_w
-
-  # 70% clinical Time-in-Range target tick
-  tick_x = bar_x + int(bar_w * 0.70)
-  M5.Display.drawLine(tick_x, bar_y - 2, tick_x, bar_y + bar_h + 1, DARKGREY)
 
 def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
   global prevStr, mode, bottomPanelY, bottomPanelDirty, tempStr, pressureStr, humidityStr, stats1d, stats7d, MIN, MAX
@@ -581,46 +552,55 @@ def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
       rotate = 3 if mode >= 4 else 1
       M5.Display.setRotation(rotate)
 
-      clear_y = max(0, bottomPanelY - 6)
+      clear_y = bottomPanelY - 2
       M5.Display.fillRect(0, clear_y, SCREEN_WIDTH, SCREEN_HEIGHT - clear_y, M5.Display.COLOR.BLACK)
+      drawSeparatorLine(bottomPanelY)
 
-      y_base = bottomPanelY + 10
+      y_base = bottomPanelY + 5
+      val_size = BOTTOM_VAL_SIZE
       M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-      M5.Display.setTextSize(1.5)
+      M5.Display.setTextSize(val_size)
       f_val = M5.Display.fontHeight()
-      y_val = int(y_base + (SCREEN_HEIGHT - y_base - f_val) / 2) + 5
-      fy_unit = int(y_val + (SCREEN_HEIGHT - y_val) / 2) - 20 - 5
+      y_val = max(y_base + 2, min(SCREEN_HEIGHT - f_val - 2, y_base + int((SCREEN_HEIGHT - y_base - f_val) / 2) + int(f_val * 0.03)))
 
       if current_mode == "weather":
-        M5.Display.drawLine(10, bottomPanelY, SCREEN_WIDTH - 10, bottomPanelY, DARKGREY)
+        M5.Display.setFont(M5.Display.FONTS.DejaVu40)
+        M5.Display.setTextSize(1.55)
+        fh_u = M5.Display.fontHeight()
+        fy_unit = y_val + int(f_val * 0.82) - int(fh_u * 0.82)
+        w_hpa = M5.Display.textWidth(HPA_LABEL)
+        w_hum_u = M5.Display.textWidth(HUMIDITY_LABEL)
 
         # Left: temperature
         M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         w = M5.Display.textWidth(tempStr)
         printText(tempStr, 20, y_val, silent=True)
-        printText(TEMPC_LABEL, 20 + w, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+        M5.Display.setTextSize(1.55)
+        printText(TEMPC_LABEL, 20 + w + 4, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
 
         # Center: pressure
         M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         w = M5.Display.textWidth(pressureStr)
-        px = int((SCREEN_WIDTH - w) / 2) - 60
+        px = int((SCREEN_WIDTH - (w + 6 + w_hpa)) / 2)
         printText(pressureStr, px, y_val, silent=True)
-        printText(HPA_LABEL, px + w, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+        M5.Display.setTextSize(1.55)
+        printText(HPA_LABEL, px + w + 6, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
 
         # Right: humidity
         M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         w = M5.Display.textWidth(humidityStr)
-        printText(humidityStr, SCREEN_WIDTH - w - 20 - 90, y_val, silent=True)
-        printText(HUMIDITY_LABEL, SCREEN_WIDTH - 20 - 90, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+        hx = SCREEN_WIDTH - 20 - (w + 6 + w_hum_u)
+        printText(humidityStr, hx, y_val, silent=True)
+        M5.Display.setTextSize(1.55)
+        printText(HUMIDITY_LABEL, hx + w + 6, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
       else:
-        drawTirDividerBar(bottomPanelY, data, noNetwork=noNetwork)
-
-        # Stacked two-line label metrics in DejaVu40 (textSize=1)
+        # Stacked two-line label metrics in DejaVu40 (textSize=1.2)
+        lbl_size = 1.2
         M5.Display.setFont(M5.Display.FONTS.DejaVu40)
-        M5.Display.setTextSize(1)
+        M5.Display.setTextSize(lbl_size)
         fh_lbl = M5.Display.fontHeight()
         lbl_top_y = y_val + int((f_val - (2 * fh_lbl + 6)) / 2)
         lbl_bot_y = lbl_top_y + fh_lbl + 6
@@ -638,7 +618,7 @@ def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
 
         # Measure big value widths
         M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         w_tir = M5.Display.textWidth(tirStr)
         w_avg = M5.Display.textWidth(avgStr)
         w_cv = M5.Display.textWidth(cvStr)
@@ -646,25 +626,25 @@ def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
         # Left slot: Time in Range (TIR % 7d / 1d)
         tir_x = 20
         printText(tirStr, tir_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=tirColor, silent=True)
-        M5.Display.setTextSize(1)
+        M5.Display.setTextSize(lbl_size)
         printText(tir_lbl_top, tir_x + w_tir + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
         printText(tir_lbl_bot, tir_x + w_tir + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
 
         # Center slot: Average SGV
         avg_total_w = w_avg + 10 + avg_lbl_w
         avg_x = int((SCREEN_WIDTH - avg_total_w) / 2)
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         printText(avgStr, avg_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=avgColor, silent=True)
-        M5.Display.setTextSize(1)
+        M5.Display.setTextSize(lbl_size)
         printText(avg_lbl_top, avg_x + w_avg + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
         printText(avg_lbl_bot, avg_x + w_avg + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
 
         # Right slot: Variability (CV %)
         cv_total_w = w_cv + 10 + cv_lbl_w
         cv_x = SCREEN_WIDTH - 20 - cv_total_w
-        M5.Display.setTextSize(1.5)
+        M5.Display.setTextSize(val_size)
         printText(cvStr, cv_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=cvColor, silent=True)
-        M5.Display.setTextSize(1)
+        M5.Display.setTextSize(lbl_size)
         printText(cv_lbl_top, cv_x + w_cv + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
         printText(cv_lbl_bot, cv_x + w_cv + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
 
@@ -794,91 +774,152 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     #draw battery level 
     printBatteryLevel(useLock=True)
  
-    M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
-    M5.Display.setTextSize(4)
-    x = 10
-    w = M5.Display.textWidth(sgvStr) 
-    f = M5.Display.fontHeight()
-    y = int((SCREEN_HEIGHT - f) / 2) + 30
-
-    #draw separator line
+    # Top separator line (fixed header, 5px thick grey)
     if clear:
-      M5.Display.drawLine(10, y, SCREEN_WIDTH-10, y, DARKGREY)
-    
-    #draw sgv
-    y += 30
+      drawSeparatorLine(TOP_PANEL_BOTTOM_Y)
+
+    # Middle panel geometry strictly between the two 5px separators
+    mid_top = TOP_PANEL_BOTTOM_Y + 4
+    mid_bot = BOTTOM_PANEL_DEFAULT_Y - 4
+    mid_h = mid_bot - mid_top
+
+    # Left column (x = 20..856): maximum-size SGV value + mg/dL right beside it
+    sgv_col_x = 20
+    sgv_col_end = 856
+    M5.Display.setFont(M5.Display.FONTS.DejaVu40)
+    M5.Display.setTextSize(SGV_UNIT_SIZE)
+    w_unit = M5.Display.textWidth(SGV_LABEL)
+    fh_unit = M5.Display.fontHeight()
+    sgv_fit_w = sgv_col_end - sgv_col_x - w_unit - 8
+    M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+    M5.Display.setTextSize(SGV_TEXT_SIZE)
+    w_sgv_raw = M5.Display.textWidth(sgvStr)
+    sgv_sx = SGV_TEXT_SIZE
+    if w_sgv_raw > sgv_fit_w and w_sgv_raw > 0:
+       sgv_sx = SGV_TEXT_SIZE * (sgv_fit_w / w_sgv_raw)
+    sgv_sy = min(SGV_TEXT_SIZE_Y, sgv_sx * 1.20)
+    try:
+       M5.Display.setTextSize(sgv_sx, sgv_sy)
+    except Exception:
+       M5.Display.setTextSize(sgv_sx)
+    w_sgv = M5.Display.textWidth(sgvStr)
+    f_sgv = M5.Display.fontHeight()
+    sgv_x = sgv_col_x
+    # Visually center SGV digits between top and bottom separators (compensate Montserrat48 top ascent padding)
+    sgv_y = mid_top + int((mid_h - f_sgv) / 2) - int(f_sgv * 0.02)
+
     drawSgv = False
     if ("sgvStr" in prevStr and prevStr["sgvStr"] != sgvStr) or ("sgvStrColor" in prevStr and prevStr["sgvStrColor"] != backgroundColor):
-       M5.Display.fillRect(x, y, M5.Display.textWidth("8888")-40, f, M5.Display.COLOR.BLACK)
+       M5.Display.fillRect(0, mid_top, sgv_col_end, mid_h, M5.Display.COLOR.BLACK)
        drawSgv = True
-    if drawSgv or "sgvStr" not in prevStr:  
-       printText(sgvStr, x, y, textColor=backgroundColor)
-    M5.Display.setTextSize(1)
-    
-    ly = y+f-100
-    M5.Display.setFont(M5.Display.FONTS.DejaVu40)
-    sgvLabelRight = x + w + M5.Display.textWidth(SGV_LABEL)
-    if drawSgv or "sgvStr" not in prevStr:  
-       printText(SGV_LABEL, x+w, ly, font=M5.Display.FONTS.DejaVu40)
-    
+    if drawSgv or "sgvStr" not in prevStr:
+       try:
+          M5.Display.setClipRect(0, mid_top, SCREEN_WIDTH, mid_h)
+       except Exception:
+          pass
+       printText(sgvStr, sgv_x, sgv_y, backgroundColor=None, textColor=backgroundColor)
+       M5.Display.setFont(M5.Display.FONTS.DejaVu40)
+       try:
+          M5.Display.setTextSize(SGV_UNIT_SIZE, SGV_UNIT_SIZE)
+       except Exception:
+          M5.Display.setTextSize(SGV_UNIT_SIZE)
+       unit_x = sgv_x + w_sgv + 8
+       # Align visual baseline of mg/dL flush with the bottom of SGV digits
+       unit_y = sgv_y + int(f_sgv * 0.82) - int(fh_unit * 0.82)
+       printText(SGV_LABEL, unit_x, unit_y, font=M5.Display.FONTS.DejaVu40, backgroundColor=None, textColor=DARKGREY, silent=True)
+       try:
+          M5.Display.clearClipRect()
+       except Exception:
+          pass
+       # Re-assert both 5px separators
+       drawSeparatorLine(TOP_PANEL_BOTTOM_Y)
+       drawSeparatorLine(BOTTOM_PANEL_DEFAULT_Y)
+    try:
+       M5.Display.setTextSize(1, 1)
+    except Exception:
+       M5.Display.setTextSize(1)
+
     prevStr["sgvStr"] = sgvStr
     prevStr["sgvStrColor"] = backgroundColor
 
-    #draw sgv diff
-    radius = 60
-    gap = 0
-    M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
-    M5.Display.setTextSize(2)
-    f = M5.Display.fontHeight()
-    w = M5.Display.textWidth(sgvDiffStr)
-    x = SCREEN_WIDTH - 20 - (2*radius) - gap - w
-    drawSgvDiff = False
-    if "sgvDiffStr" in prevStr:
-       fx = SCREEN_WIDTH - 20 - (2*radius) - gap - M5.Display.textWidth(prevStr["sgvDiffStr"])
-       if prevStr["sgvDiffStr"] != sgvDiffStr:
-         M5.Display.fillRect(fx, y, M5.Display.textWidth(prevStr["sgvDiffStr"]), f+5, M5.Display.COLOR.BLACK)
-         drawSgvDiff = True
-    if drawSgvDiff or "sgvDiffStr" not in prevStr:  
-       sgvDiffColor = DARKGREY
-       if not tooOld and not muchTooOld:
-         fabsSgvDiff = math.fabs(sgvDiff)
-         if sgv <= EMERGENCY_MIN: 
-           sgvDiffColor = DARKGREEN if sgvDiff > 0 else RED
-         elif sgv >= EMERGENCY_MAX:
-           sgvDiffColor = DARKGREEN if sgvDiff < 0 else RED  
-         elif sgv < MIN:
-           sgvDiffColor = DARKGREEN if sgvDiff > 0 else RED
-         elif sgv > MAX:
-           sgvDiffColor = DARKGREEN if sgvDiff < 0 else RED
-         else:
-           sgvDiffColor = ORANGE if fabsSgvDiff >= 30 else DARKGREY         
-       printText(sgvDiffStr, x, y+20, textColor=sgvDiffColor)
-    M5.Display.setTextSize(1)
-    lx = x
-    prevStr["sgvDiffStr"] = sgvDiffStr
-    
-    #draw arrow
-    x += w + gap + radius
-    y += int(f / 2) 
+    # Right column (x = 858..1260): Row 1 = Diff + Arrow, Row 2 = 5-seg Freshness
+    right_margin = SCREEN_WIDTH - 20
+    arrow_r = 46
+    arrow_cx = right_margin - 46
+    row1_cy = mid_top + 117
+    row1_clear_h = 239
 
-    if "directionStr" not in prevStr or prevStr["directionStr"] != directionStr or "directionStrColor" not in prevStr or prevStr["directionStrColor"] != arrowColor:     
-       if directionStr == 'DoubleUp': drawArrow(x, y+20, radius=radius, color=arrowColor, is_double=True)
-       elif directionStr == 'DoubleDown': drawArrow(x, y+20, radius=radius, angle_degrees=180, color=arrowColor, is_double=True) 
-       elif directionStr == 'SingleUp': drawArrow(x, y+20, radius=radius, color=arrowColor)
-       elif directionStr == 'SingleDown': drawArrow(x, y+20, radius=radius, angle_degrees=180, color=arrowColor)
-       elif directionStr == 'Flat': drawArrow(x, y+20, radius=radius, angle_degrees=90, color=arrowColor)
-       elif directionStr == 'FortyFiveUp': drawArrow(x, y+20, radius=radius, angle_degrees=45, color=arrowColor)
-       elif directionStr == 'FortyFiveDown': drawArrow(x, y+20, radius=radius, angle_degrees=135, color=arrowColor)
+    # Compute SGV diff color first so color changes also trigger a clean redraw
+    sgvDiffColor = DARKGREY
+    if not tooOld and not muchTooOld:
+      fabsSgvDiff = math.fabs(sgvDiff)
+      if sgv <= EMERGENCY_MIN:
+        sgvDiffColor = DARKGREEN if sgvDiff > 0 else RED
+      elif sgv >= EMERGENCY_MAX:
+        sgvDiffColor = DARKGREEN if sgvDiff < 0 else RED
+      elif sgv < MIN:
+        sgvDiffColor = DARKGREEN if sgvDiff > 0 else RED
+      elif sgv > MAX:
+        sgvDiffColor = DARKGREEN if sgvDiff < 0 else RED
+      else:
+        sgvDiffColor = ORANGE if fabsSgvDiff >= 30 else DARKGREY
+
+    # Row 1a: SGV diff right-aligned next to arrow (fills width and extends vertically toward freshness bar)
+    diff_clear_x = sgv_col_end + 2
+    diff_right_limit = arrow_cx - 52
+    diff_max_w = diff_right_limit - diff_clear_x
+    M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+    M5.Display.setTextSize(DIFF_TEXT_SIZE)
+    w_diff_raw = M5.Display.textWidth(sgvDiffStr)
+    diff_sx = DIFF_TEXT_SIZE
+    if w_diff_raw > diff_max_w and w_diff_raw > 0:
+       diff_sx = DIFF_TEXT_SIZE * (diff_max_w / w_diff_raw)
+    diff_sy = min(DIFF_TEXT_SIZE, diff_sx * 1.45)
+    try:
+       M5.Display.setTextSize(diff_sx, diff_sy)
+    except Exception:
+       M5.Display.setTextSize(diff_sx)
+    w_diff = M5.Display.textWidth(sgvDiffStr)
+    f_diff = M5.Display.fontHeight()
+    diff_x = max(diff_clear_x, diff_right_limit - w_diff)
+    diff_y = row1_cy - int(f_diff / 2) - int(f_diff * 0.015)
+
+    drawSgvDiff = False
+    if ("sgvDiffStr" in prevStr and prevStr["sgvDiffStr"] != sgvDiffStr) or ("sgvDiffColor" in prevStr and prevStr["sgvDiffColor"] != sgvDiffColor):
+       M5.Display.fillRect(diff_clear_x, mid_top, diff_right_limit - diff_clear_x + 2, row1_clear_h, M5.Display.COLOR.BLACK)
+       drawSgvDiff = True
+    if drawSgvDiff or "sgvDiffStr" not in prevStr:
+       try:
+          M5.Display.setClipRect(0, mid_top, SCREEN_WIDTH, row1_clear_h)
+       except Exception:
+          pass
+       printText(sgvDiffStr, diff_x, diff_y, backgroundColor=None, textColor=sgvDiffColor)
+       try:
+          M5.Display.clearClipRect()
+       except Exception:
+          pass
+       drawSeparatorLine(TOP_PANEL_BOTTOM_Y)
+    try:
+       M5.Display.setTextSize(1, 1)
+    except Exception:
+       M5.Display.setTextSize(1)
+    prevStr["sgvDiffStr"] = sgvDiffStr
+    prevStr["sgvDiffColor"] = sgvDiffColor
+
+    # Row 1b: Trend arrow (clear generous square box before redraw)
+    if "directionStr" not in prevStr or prevStr["directionStr"] != directionStr or "directionStrColor" not in prevStr or prevStr["directionStrColor"] != arrowColor:
+       M5.Display.fillRect(arrow_cx - 54, mid_top, SCREEN_WIDTH - (arrow_cx - 54), row1_clear_h, M5.Display.COLOR.BLACK)
+       if directionStr == 'DoubleUp': drawArrow(arrow_cx, row1_cy, radius=arrow_r, color=arrowColor, is_double=True)
+       elif directionStr == 'DoubleDown': drawArrow(arrow_cx, row1_cy, radius=arrow_r, angle_degrees=180, color=arrowColor, is_double=True)
+       elif directionStr == 'SingleUp': drawArrow(arrow_cx, row1_cy, radius=arrow_r, color=arrowColor)
+       elif directionStr == 'SingleDown': drawArrow(arrow_cx, row1_cy, radius=arrow_r, angle_degrees=180, color=arrowColor)
+       elif directionStr == 'Flat': drawArrow(arrow_cx, row1_cy, radius=arrow_r, angle_degrees=90, color=arrowColor)
+       elif directionStr == 'FortyFiveUp': drawArrow(arrow_cx, row1_cy, radius=arrow_r, angle_degrees=45, color=arrowColor)
+       elif directionStr == 'FortyFiveDown': drawArrow(arrow_cx, row1_cy, radius=arrow_r, angle_degrees=135, color=arrowColor)
     prevStr["directionStr"] = directionStr
     prevStr["directionStrColor"] = arrowColor
 
-    #draw dateStr
-    M5.Display.setFont(M5.Display.FONTS.DejaVu40)
-    w = int(max(280, M5.Display.textWidth(dateStr) if dateStr else 280) * 1.2)
-    x = lx + int((SCREEN_WIDTH-lx-w)/2)
-    x = min(x, SCREEN_WIDTH - 10 - w)
-    fh = M5.Display.fontHeight()
-
+    # Row 2: 5-segment freshness indicator (cleanly right-aligned under diff + arrow)
     try:
        the_date = getDateTuple(sgvDateStr)
        diff_sec = max(0, now - utime.mktime(the_date))
@@ -886,11 +927,6 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     except Exception:
        minutes_ago = 0
 
-    # Multi-phase indicator:
-    # Phase 1 (0 to 5 mins): 1 line per min in DARKGREY (unfilled = DARKGREY frame)
-    # Phase 2 (5 to 10 mins): Overdue minutes overwrite segments in ORANGE (1 overdue min per line)
-    # Phase 3 (10 to 70 mins): 10-minute blocks in RED (unfilled = RED frame)
-    # Phase 4 (70+ mins): 5 empty RED frames
     if minutes_ago < 5:
        lineState = f"norm_{minutes_ago}"
     elif minutes_ago < 10:
@@ -901,26 +937,23 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     else:
        lineState = "dead_0"
 
-    drawDateLines = False
-    
-    seg_h = 25
-    seg_y = ly + int((fh - seg_h) / 2)
+    seg_total_w = 394
+    seg_x0 = right_margin - seg_total_w
+    seg_h = 34
+    seg_y = mid_top + 249
 
+    drawDateLines = False
     if "dateStr" in prevStr and prevStr["dateStr"] != lineState:
-       clear_x = sgvLabelRight + 10 #10 pixels right from SGV_LABEL
-       clear_w = SCREEN_WIDTH - clear_x
-       clear_y = min(ly - 5, seg_y - 5)
-       clear_h = max(fh + 10, seg_h + 10)
-       M5.Display.fillRect(clear_x, clear_y, clear_w, clear_h, M5.Display.COLOR.BLACK)
+       M5.Display.fillRect(seg_x0 - 8, seg_y - 8, seg_total_w + 16, seg_h + 16, M5.Display.COLOR.BLACK)
        drawDateLines = True
 
     if drawDateLines or "dateStr" not in prevStr:
        gap = 14
-       seg_w = int((w - 4 * gap) / 5)
+       seg_w = int((seg_total_w - 4 * gap) / 5)
 
        if minutes_ago < 5:
           for i in range(5):
-             seg_x = x + i * (seg_w + gap)
+             seg_x = seg_x0 + i * (seg_w + gap)
              if i < minutes_ago:
                 M5.Display.fillRect(seg_x, seg_y, seg_w, seg_h, DARKGREY)
              else:
@@ -929,7 +962,7 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
        elif minutes_ago < 10:
           overdue_mins = minutes_ago - 5
           for i in range(5):
-             seg_x = x + i * (seg_w + gap)
+             seg_x = seg_x0 + i * (seg_w + gap)
              if i < overdue_mins:
                 M5.Display.fillRect(seg_x, seg_y, seg_w, seg_h, ORANGE)
              else:
@@ -937,24 +970,22 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
        elif minutes_ago < MUCH_TOO_OLD_DATA:
           red_blocks = min(5, minutes_ago // 10)
           for i in range(5):
-             seg_x = x + i * (seg_w + gap)
+             seg_x = seg_x0 + i * (seg_w + gap)
              if i < red_blocks:
                 M5.Display.fillRect(seg_x, seg_y, seg_w, seg_h, RED)
              else:
                 M5.Display.drawRect(seg_x, seg_y, seg_w, seg_h, RED)
                 M5.Display.drawRect(seg_x + 1, seg_y + 1, seg_w - 2, seg_h - 2, RED)
        else:
-          # After 70 mins (MUCH_TOO_OLD_DATA): 5 empty RED frames
           for i in range(5):
-             seg_x = x + i * (seg_w + gap)
+             seg_x = seg_x0 + i * (seg_w + gap)
              M5.Display.drawRect(seg_x, seg_y, seg_w, seg_h, RED)
              M5.Display.drawRect(seg_x + 1, seg_y + 1, seg_w - 2, seg_h - 2, RED)
 
     prevStr["dateStr"] = lineState
 
-    #draw bottom panel (weather / 7d stats / 1d stats)
-    y += f + 55
-    bottomPanelY = y
+    # Bottom panel (weather / 7d stats / 1d stats)
+    bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
     lastNoNetwork = noNetwork
     drawBottomPanel(useLock=True, noNetwork=noNetwork, forceClear=clear)
 
@@ -1407,6 +1438,40 @@ def onTouchSwipe(t):
 config = ap.readConfigFile()
 
 M5.begin()
+
+# UiFlow2 v2.5+ defaults TZ to GMT+8 (POSIX UTC-8); reset to UTC so localtime/mktime match NTP UTC
+try:
+   time.timezone("GMT0")
+except Exception:
+   pass
+
+# UiFlow2 v2.5+ aliases DejaVu72 to Montserrat48 (48px instead of 72px); compute exact dynamic scales
+try:
+   M5.Display.setFont(M5.Display.FONTS.DejaVu40)
+   M5.Display.setTextSize(SGV_UNIT_SIZE)
+   _unit_w = M5.Display.textWidth(SGV_LABEL)
+   M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+   M5.Display.setTextSize(1)
+   _base72_h = M5.Display.fontHeight()
+   _base72_w3 = max(M5.Display.textWidth("888"), M5.Display.textWidth("000"), M5.Display.textWidth("388"))
+   _base72_wdiff = M5.Display.textWidth("(-99)")
+   _base72_wclk5 = M5.Display.textWidth("00:00")
+   _base72_wclk8 = M5.Display.textWidth("00:00:00")
+   if _base72_h > 0:
+      FONT72_SCALE = 72.0 / _base72_h
+      _mid_h = (BOTTOM_PANEL_DEFAULT_Y - 4) - (TOP_PANEL_BOTTOM_Y + 4)
+      _sgv_max_w = max(560, 836 - _unit_w - 10)
+      CLOCK_TEXT_SIZE = min((TOP_PANEL_BOTTOM_Y - 16) / _base72_h, 940.0 / _base72_wclk5 if _base72_wclk5 > 0 else 2.4 * FONT72_SCALE)
+      CLOCK_SEC_TEXT_SIZE = min((TOP_PANEL_BOTTOM_Y - 16) / _base72_h, 940.0 / _base72_wclk8 if _base72_wclk8 > 0 else 2.1 * FONT72_SCALE)
+      # Keep SGV width fitted to 3 digits + mg/dL, with subtle 1.20x vertical boost to fill separator band
+      SGV_TEXT_SIZE = min((_mid_h * 1.24) / _base72_h, _sgv_max_w / _base72_w3 if _base72_w3 > 0 else 5.8 * FONT72_SCALE)
+      SGV_TEXT_SIZE_Y = min((_mid_h * 1.32) / _base72_h, SGV_TEXT_SIZE * 1.20)
+      # Allow tall diff up to 232px cell; per-string draw scales (sx, sy) into diff_max_w x row1_clear_h
+      DIFF_TEXT_SIZE = 232.0 / _base72_h
+      BOTTOM_VAL_SIZE = min((SCREEN_HEIGHT - BOTTOM_PANEL_DEFAULT_Y - 18) / _base72_h, 2.10 * FONT72_SCALE)
+   print("Font scales -> base72_h:", _base72_h, "SGV:", SGV_TEXT_SIZE, "DIFF:", DIFF_TEXT_SIZE, "CLK:", CLOCK_TEXT_SIZE, "BOT:", BOTTOM_VAL_SIZE)
+except Exception as e:
+   sys.print_exception(e)
 
 response = None
 
