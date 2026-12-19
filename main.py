@@ -29,6 +29,10 @@ EMERGENCY_PAUSE_INTERVAL = 1800  #sec = 30 mins
 MODES = ["full_all", "full_date", "full_battery", "basic", "flip_full_all", "flip_full_date", "flip_full_battery", "chart", "flip_chart"]
 SGVDICT_FILE = 'sgvdict.txt'
 RESPONSE_FILE = 'response.json'
+STATS_1D_FILE = 'stats1d.json'
+STATS_7D_FILE = 'stats7d.json'
+STATS_REFRESH_INTERVAL_SEC = 900 # Refresh secondary stats interval every 15 minutes
+BOTTOM_PANEL_DEFAULT_Y = 547
 POLL_INTERVAL_SEC = 60 # 1-minute interval for dateStr refresh
 REQUEST_TIMEOUT_SEC = 10 # Fast HTTP request timeout for dateStr refresh
 EXPECTED_INTERVAL_SEC = 300 # Expected SGV reading arrival interval (5 minutes)
@@ -50,10 +54,23 @@ DARKGREY = 8421504 # 128 × 65536 + 128 × 256 + 128
 ORANGE = 10050560 # 153 × 65536 + 92 × 256 + 0
 RED = 8388608 # 128 x 65536 + 0 × 256 + 0
 DARKGREEN = 16384 # 0 x 65536 + 64 x 256 + 0
+VERY_LOW_RED = 11796480 # 180 × 65536 + 0 × 256 + 0
+VERY_HIGH_ORANGE = 11812864 # 180 × 65536 + 64 × 256 + 0
+TRACK_GREY = 2631720 # 40 × 65536 + 40 × 256 + 40
 
 drawScreenLock = _thread.allocate_lock()
 
 prevStr = {}
+stats1d = None
+stats7d = None
+lastStats1dFetch = 0
+lastStats7dFetch = 0
+lastStatsDay = None
+bottomModes = ["7d", "1d"]
+bottomModeIdx = 0
+bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
+bottomPanelDirty = False
+lastNoNetwork = False
 
 def getBatteryLevel():
   v = M5.Power.getBatteryVoltage()
@@ -99,6 +116,37 @@ def readResponseFile():
     sys.print_exception(e)
     saveError(e)
     response = None
+
+def saveStatsFile(filename, data):
+  if data is None:
+    return
+  try:
+    with open(filename, 'w') as statsFile:
+      ujson.dump(data, statsFile)
+  except Exception as e:
+    sys.print_exception(e)
+
+def readStatsFile(filename):
+  try:
+    with open(filename, 'r') as statsFile:
+      data = ujson.loads(statsFile.read())
+      if isinstance(data, dict) and "error" not in data:
+        return data
+  except Exception:
+    pass
+  return None
+
+def getBottomMode():
+  global bottomModes, bottomModeIdx
+  if not bottomModes:
+    return "7d"
+  return bottomModes[bottomModeIdx % len(bottomModes)]
+
+def cycleBottomMode():
+  global bottomModes, bottomModeIdx
+  if len(bottomModes) > 1:
+    bottomModeIdx = (bottomModeIdx + 1) % len(bottomModes)
+  return getBottomMode()
     
 def saveSgvFile(sgvdict):
   items = []
@@ -407,8 +455,232 @@ def printBatteryLevel(useLock=False, silent=False):
     sys.print_exception(e)
     saveError(e)
 
+def readEnvValues():
+  global envUnit
+  t_str = "--"
+  p_str = "---"
+  h_str = "--"
+  try:
+    if envUnit != None:
+      t_str = "%.0f" % envUnit.read_temperature()
+      p_str = "%.0f" % envUnit.read_pressure()
+      h_str = "%.0f" % envUnit.read_humidity()
+  except Exception as e:
+    sys.print_exception(e)
+  return t_str, p_str, h_str
+
+def drawTirDividerBar(y_line, stats_data, noNetwork=False):
+  bar_x = 10
+  bar_w = SCREEN_WIDTH - 20
+  bar_h = 10
+  bar_y = y_line - 4
+
+  readings = stats_data.get("readings", 0) if isinstance(stats_data, dict) else 0
+  metrics = stats_data.get("cgmMetrics") if isinstance(stats_data, dict) else None
+  if readings <= 0 or not isinstance(metrics, dict):
+    M5.Display.drawLine(10, y_line, SCREEN_WIDTH - 10, y_line, DARKGREY)
+    return
+
+  vlow = metrics.get("veryLowCount", 0) or 0
+  below = metrics.get("belowRangeCount", 0) or 0
+  low_only = max(0, below - vlow)
+  in_rng = metrics.get("inRangeCount", 0) or 0
+  vhigh = metrics.get("veryHighCount", 0) or 0
+  above = metrics.get("aboveRangeCount", 0) or 0
+  high_only = max(0, above - vhigh)
+
+  segments = [
+    (vlow, DARKGREY if noNetwork else VERY_LOW_RED),
+    (low_only, DARKGREY if noNetwork else RED),
+    (in_rng, DARKGREY if noNetwork else DARKGREEN),
+    (high_only, DARKGREY if noNetwork else ORANGE),
+    (vhigh, DARKGREY if noNetwork else VERY_HIGH_ORANGE),
+  ]
+  non_zero = [(c, col) for (c, col) in segments if c > 0]
+  if not non_zero:
+    M5.Display.drawLine(10, y_line, SCREEN_WIDTH - 10, y_line, DARKGREY)
+    return
+
+  M5.Display.fillRect(bar_x, bar_y, bar_w, bar_h, TRACK_GREY)
+  cur_x = bar_x
+  for idx, (cnt, col) in enumerate(non_zero):
+    if idx == len(non_zero) - 1:
+      seg_w = (bar_x + bar_w) - cur_x
+    else:
+      seg_w = max(4, int(round(bar_w * cnt / readings)))
+      if cur_x + seg_w > bar_x + bar_w:
+        seg_w = (bar_x + bar_w) - cur_x
+    if seg_w > 0:
+      draw_w = seg_w - (2 if idx < len(non_zero) - 1 and seg_w > 6 else 0)
+      M5.Display.fillRect(cur_x, bar_y, draw_w, bar_h, col)
+      cur_x += seg_w
+
+  # 70% clinical Time-in-Range target tick
+  tick_x = bar_x + int(bar_w * 0.70)
+  M5.Display.drawLine(tick_x, bar_y - 2, tick_x, bar_y + bar_h + 1, DARKGREY)
+
+def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
+  global prevStr, mode, bottomPanelY, bottomPanelDirty, tempStr, pressureStr, humidityStr, stats1d, stats7d, MIN, MAX
+
+  current_mode = getBottomMode()
+  if current_mode == "weather":
+    tempStr, pressureStr, humidityStr = readEnvValues()
+    stateKey = ("weather", tempStr, pressureStr, humidityStr)
+  else:
+    data = stats7d if current_mode == "7d" else stats1d
+    readings = data.get("readings", 0) if isinstance(data, dict) else 0
+    metrics = data.get("cgmMetrics") if isinstance(data, dict) else None
+    if readings > 0 and isinstance(metrics, dict):
+      tir_val = metrics.get("timeInRangePct")
+      avg_val = data.get("avgSgv")
+      cv_val = metrics.get("cvPct")
+      tirStr = str(int(round(tir_val))) if tir_val is not None else "--"
+      avgStr = str(int(round(avg_val))) if avg_val is not None else "---"
+      cvStr = str(int(round(cv_val))) if cv_val is not None else "--"
+
+      if noNetwork:
+        tirColor = DARKGREY
+        avgColor = DARKGREY
+        cvColor = DARKGREY
+      else:
+        if tir_val is None: tirColor = DARKGREY
+        elif tir_val >= 70.0: tirColor = DARKGREEN
+        elif tir_val >= 50.0: tirColor = ORANGE
+        else: tirColor = RED
+
+        if avg_val is None: avgColor = DARKGREY
+        elif avg_val < MIN: avgColor = RED
+        elif avg_val <= MAX: avgColor = DARKGREEN
+        else: avgColor = ORANGE
+
+        if cv_val is None: cvColor = DARKGREY
+        elif cv_val <= 36.0: cvColor = DARKGREEN
+        else: cvColor = ORANGE
+    else:
+      tirStr = "--"
+      avgStr = "---"
+      cvStr = "--"
+      tirColor = DARKGREY
+      avgColor = DARKGREY
+      cvColor = DARKGREY
+
+    stateKey = (current_mode, tirStr, avgStr, cvStr, tirColor, avgColor, cvColor, readings, noNetwork)
+
+  if not forceClear and prevStr.get("bottomPanel") == stateKey:
+    return
+
+  locked = False
+  if not useLock:
+    if drawScreenLock.locked():
+      bottomPanelDirty = True
+      return
+    locked = drawScreenLock.acquire()
+
+  if locked or useLock:
+    try:
+      rotate = 3 if mode >= 4 else 1
+      M5.Display.setRotation(rotate)
+
+      clear_y = max(0, bottomPanelY - 6)
+      M5.Display.fillRect(0, clear_y, SCREEN_WIDTH, SCREEN_HEIGHT - clear_y, M5.Display.COLOR.BLACK)
+
+      y_base = bottomPanelY + 10
+      M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+      M5.Display.setTextSize(1.5)
+      f_val = M5.Display.fontHeight()
+      y_val = int(y_base + (SCREEN_HEIGHT - y_base - f_val) / 2) + 5
+      fy_unit = int(y_val + (SCREEN_HEIGHT - y_val) / 2) - 20 - 5
+
+      if current_mode == "weather":
+        M5.Display.drawLine(10, bottomPanelY, SCREEN_WIDTH - 10, bottomPanelY, DARKGREY)
+
+        # Left: temperature
+        M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+        M5.Display.setTextSize(1.5)
+        w = M5.Display.textWidth(tempStr)
+        printText(tempStr, 20, y_val, silent=True)
+        printText(TEMPC_LABEL, 20 + w, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+
+        # Center: pressure
+        M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+        M5.Display.setTextSize(1.5)
+        w = M5.Display.textWidth(pressureStr)
+        px = int((SCREEN_WIDTH - w) / 2) - 60
+        printText(pressureStr, px, y_val, silent=True)
+        printText(HPA_LABEL, px + w, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+
+        # Right: humidity
+        M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+        M5.Display.setTextSize(1.5)
+        w = M5.Display.textWidth(humidityStr)
+        printText(humidityStr, SCREEN_WIDTH - w - 20 - 90, y_val, silent=True)
+        printText(HUMIDITY_LABEL, SCREEN_WIDTH - 20 - 90, fy_unit, font=M5.Display.FONTS.DejaVu40, silent=True)
+      else:
+        drawTirDividerBar(bottomPanelY, data, noNetwork=noNetwork)
+
+        # Stacked two-line label metrics in DejaVu40 (textSize=1)
+        M5.Display.setFont(M5.Display.FONTS.DejaVu40)
+        M5.Display.setTextSize(1)
+        fh_lbl = M5.Display.fontHeight()
+        lbl_top_y = y_val + int((f_val - (2 * fh_lbl + 6)) / 2)
+        lbl_bot_y = lbl_top_y + fh_lbl + 6
+
+        tir_lbl_top = "TIR"
+        tir_lbl_bot = "% " + current_mode
+        avg_lbl_top = "AVG"
+        avg_lbl_bot = SGV_LABEL
+        cv_lbl_top = "CV"
+        cv_lbl_bot = "%"
+
+        tir_lbl_w = max(M5.Display.textWidth(tir_lbl_top), M5.Display.textWidth(tir_lbl_bot))
+        avg_lbl_w = max(M5.Display.textWidth(avg_lbl_top), M5.Display.textWidth(avg_lbl_bot))
+        cv_lbl_w = max(M5.Display.textWidth(cv_lbl_top), M5.Display.textWidth(cv_lbl_bot))
+
+        # Measure big value widths
+        M5.Display.setFont(M5.Display.FONTS.DejaVu72)
+        M5.Display.setTextSize(1.5)
+        w_tir = M5.Display.textWidth(tirStr)
+        w_avg = M5.Display.textWidth(avgStr)
+        w_cv = M5.Display.textWidth(cvStr)
+
+        # Left slot: Time in Range (TIR % 7d / 1d)
+        tir_x = 20
+        printText(tirStr, tir_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=tirColor, silent=True)
+        M5.Display.setTextSize(1)
+        printText(tir_lbl_top, tir_x + w_tir + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+        printText(tir_lbl_bot, tir_x + w_tir + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+
+        # Center slot: Average SGV
+        avg_total_w = w_avg + 10 + avg_lbl_w
+        avg_x = int((SCREEN_WIDTH - avg_total_w) / 2)
+        M5.Display.setTextSize(1.5)
+        printText(avgStr, avg_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=avgColor, silent=True)
+        M5.Display.setTextSize(1)
+        printText(avg_lbl_top, avg_x + w_avg + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+        printText(avg_lbl_bot, avg_x + w_avg + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+
+        # Right slot: Variability (CV %)
+        cv_total_w = w_cv + 10 + cv_lbl_w
+        cv_x = SCREEN_WIDTH - 20 - cv_total_w
+        M5.Display.setTextSize(1.5)
+        printText(cvStr, cv_x, y_val, font=M5.Display.FONTS.DejaVu72, textColor=cvColor, silent=True)
+        M5.Display.setTextSize(1)
+        printText(cv_lbl_top, cv_x + w_cv + 10, lbl_top_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+        printText(cv_lbl_bot, cv_x + w_cv + 10, lbl_bot_y, font=M5.Display.FONTS.DejaVu40, textColor=DARKGREY, silent=True)
+
+      M5.Display.setTextSize(1)
+      prevStr["bottomPanel"] = stateKey
+      bottomPanelDirty = False
+    except Exception as e:
+      sys.print_exception(e)
+      saveError(e)
+    finally:
+      M5.Display.setTextSize(1)
+      if not useLock and locked:
+        drawScreenLock.release()
+
 def drawScreen(newestEntry, noNetwork=False, clear=True):
-  global response, mode, brightness, emergency, emergencyPause, MIN, MAX, EMERGENCY_MIN, EMERGENCY_MAX, startTime, rgbUnit, secondsDiff, OLD_DATA, OLD_DATA_EMERGENCY, envUnit, secondsDiff, humidityStr, pressureStr, tempStr, firstRun, prevStr
+  global response, mode, brightness, emergency, emergencyPause, MIN, MAX, EMERGENCY_MIN, EMERGENCY_MAX, startTime, rgbUnit, secondsDiff, OLD_DATA, OLD_DATA_EMERGENCY, envUnit, humidityStr, pressureStr, tempStr, firstRun, prevStr, bottomPanelY, lastNoNetwork
   
   #1280 x 720
   
@@ -487,18 +759,6 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     elif not tooOld and directionStr.endswith('Up') and sgv+10>=MAX and sgv<MAX: arrowColor = ORANGE
     elif not tooOld and directionStr.endswith('Down') and sgv-10<=MIN: arrowColor = RED
     else: arrowColor = backgroundColor  
-
-    tempStr = "--"
-    pressureStr = "---"
-    humidityStr = "--"
-    try:
-      if envUnit != None:
-        tempStr = "%.0f" % envUnit.read_temperature()
-        pressureStr = "%.0f" % envUnit.read_pressure()
-        humidityStr = "%.0f" % envUnit.read_humidity()
-    except Exception as e:
-      sys.print_exception(e)
-      #saveError(e)
 
     sgvDiff = 0
     if len(response) > 1: 
@@ -692,44 +952,11 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
 
     prevStr["dateStr"] = lineState
 
-    #draw separator line
-    y += f+55
-    M5.Display.drawLine(10, y, SCREEN_WIDTH-10, y, DARKGREY)
-    y += 10
-
-    #draw tempStr
-    M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-    M5.Display.setTextSize(1.5)
-    f = M5.Display.fontHeight()
-    w = M5.Display.textWidth(tempStr)
-    y = int(y+(SCREEN_HEIGHT-y-f)/2) + 5
-    fy = int(y+(SCREEN_HEIGHT-y)/2)-20 - 5
-    if "tempStr" not in prevStr or prevStr["tempStr"] != tempStr:
-       printText(tempStr, 20, y)
-       printText(TEMPC_LABEL, 20+w, fy, font=M5.Display.FONTS.DejaVu40)
-    prevStr["tempStr"] = tempStr
-
-    #draw pressureStr
-    M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-    w = M5.Display.textWidth(pressureStr)
-    drawPressure = False
-    if "pressureStr" in prevStr and prevStr["pressureStr"] != pressureStr:
-       prevPressureStr = prevStr["pressureStr"] + " hPa"
-       fx = int((SCREEN_WIDTH-M5.Display.textWidth(prevPressureStr))/2)-60
-       M5.Display.fillRect(fx, y, M5.Display.textWidth(prevPressureStr), f, M5.Display.COLOR.BLACK)
-       drawPressure = True
-    if "pressureStr" not in prevStr or drawPressure:   
-       printText(pressureStr, int((SCREEN_WIDTH-w)/2)-60, y)
-       printText(HPA_LABEL, int((SCREEN_WIDTH-w)/2)-60+w, fy, font=M5.Display.FONTS.DejaVu40)
-    prevStr["pressureStr"] = pressureStr
-
-    #draw humidityStr
-    M5.Display.setFont(M5.Display.FONTS.DejaVu72)
-    w = M5.Display.textWidth(humidityStr)
-    if "humidityStr" not in prevStr or prevStr["humidityStr"] != humidityStr:
-       printText(humidityStr, SCREEN_WIDTH-w-20-90, y)
-       printText(HUMIDITY_LABEL, SCREEN_WIDTH-20-90, fy, font=M5.Display.FONTS.DejaVu40)
-    prevStr["humidityStr"] = humidityStr
+    #draw bottom panel (weather / 7d stats / 1d stats)
+    y += f + 55
+    bottomPanelY = y
+    lastNoNetwork = noNetwork
+    drawBottomPanel(useLock=True, noNetwork=noNetwork, forceClear=clear)
 
     if firstRun: firstRun = False
 
@@ -790,8 +1017,46 @@ def connectToWifi(printText = True):
       time.sleep(0.25)
   return False
 
+def fetchStatsInterval(interval, local_day):
+  global API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, stats1d, stats7d, lastStats1dFetch, lastStats7dFetch, lastStatsDay
+  resp = None
+  try:
+    url = f"{API_ENDPOINT}/stats.json?action=stats&interval={interval}&cgmMetrics=true"
+    print(f"Fetching {interval}d diabetes stats...")
+    resp = requests2.get(
+      url,
+      headers={"api-secret": API_TOKEN, "accept-language": LOCALE, "accept-charset": "ascii", "x-gms-tz": TIMEZONE},
+      timeout=REQUEST_TIMEOUT_SEC
+    )
+    if resp.status_code == 200:
+      data = resp.json()
+      resp.close()
+      resp = None
+      gc.collect()
+      if isinstance(data, dict) and "error" not in data:
+        now_ts = utime.time()
+        if interval == 7:
+          stats7d = data
+          lastStats7dFetch = now_ts
+          saveStatsFile(STATS_7D_FILE, data)
+        else:
+          stats1d = data
+          lastStats1dFetch = now_ts
+          saveStatsFile(STATS_1D_FILE, data)
+        lastStatsDay = local_day
+        return True
+    else:
+      print(f"Stats ({interval}d) status code: {resp.status_code}")
+  except Exception as e:
+    sys.print_exception(e)
+  finally:
+    if resp != None:
+      try: resp.close()
+      except: pass
+  return False
+
 def backendMonitor():
-  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password
+  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password, stats1d, stats7d, lastStats1dFetch, lastStats7dFetch, lastStatsDay
   lastid = -1
   last_entry_time = -1
   retry_count = 0
@@ -812,17 +1077,27 @@ def backendMonitor():
       # Calculate time relative to the last known SGV reading
       now_datetime = getRtcDatetime()
       now = utime.mktime((now_datetime[0], now_datetime[1], now_datetime[2], now_datetime[3], now_datetime[4], now_datetime[5], 0, 0)) + secondsDiff
+      local_day = utime.localtime(now)[:3]
+      day_changed = (lastStatsDay is not None and local_day != lastStatsDay)
       diff = max(0, now - last_entry_time) if last_entry_time > 0 else 0
       time_until_target = EXPECTED_INTERVAL_SEC - diff
 
       # Target window: if near 5-minute expected arrival (~5s before) or reading is overdue
       in_arrival_window = (lastid != -1 and (time_until_target <= LEAD_TIME_SEC or diff >= EXPECTED_INTERVAL_SEC))
 
+      active_interval = 7 if getBottomMode() == "7d" else 1
+      active_stats = stats7d if active_interval == 7 else stats1d
+      need_all = (lastid == -1 or in_arrival_window or day_changed or active_stats is None)
+
       if in_arrival_window:
         current_timeout_sec = TARGET_TIMEOUT_SEC if retry_count == 0 else 15
-        backend_url = f"{API_ENDPOINT}/entries.json?count=10&waitfornextid={lastid}&timeout={current_timeout_sec * 1000}"
+        backend_url = f"{API_ENDPOINT}/entries.json?action=all&count=10&interval={active_interval}&cgmMetrics=true&waitfornextid={lastid}&timeout={current_timeout_sec * 1000}"
         backendResponseTimeout = current_timeout_sec + 5
-        print(f"Calling backend (arrival window, waitfornextid={lastid}, timeout={current_timeout_sec}s)...")
+        print(f"Calling backend (arrival window + {active_interval}d stats, waitfornextid={lastid}, timeout={current_timeout_sec}s)...")
+      elif need_all:
+        backend_url = f"{API_ENDPOINT}/entries.json?action=all&count=10&interval={active_interval}&cgmMetrics=true"
+        backendResponseTimeout = REQUEST_TIMEOUT_SEC
+        print(f"Calling backend (entries + {active_interval}d stats, retry={retry_count})...")
       else:
         backend_url = f"{API_ENDPOINT}/entries.json?count=10"
         backendResponseTimeout = REQUEST_TIMEOUT_SEC
@@ -841,9 +1116,26 @@ def backendMonitor():
         backendResponse.close()
         gc.collect()
         printTime((utime.time() - s), prefix="Received in")
+
+        if isinstance(raw_response, dict) and "entries" in raw_response:
+          entries_list = raw_response.get("entries")
+          new_stats = raw_response.get("stats")
+          if isinstance(new_stats, dict) and "error" not in new_stats:
+            now_ts = utime.time()
+            if active_interval == 7:
+              stats7d = new_stats
+              lastStats7dFetch = now_ts
+              saveStatsFile(STATS_7D_FILE, new_stats)
+            else:
+              stats1d = new_stats
+              lastStats1dFetch = now_ts
+              saveStatsFile(STATS_1D_FILE, new_stats)
+            lastStatsDay = local_day
+        else:
+          entries_list = raw_response
         
-        if raw_response and len(raw_response) > 0:
-          response = raw_response
+        if entries_list and len(entries_list) > 0:
+          response = entries_list
           new_id = response[0]["id"]
           is_new_entry = (new_id != lastid)
           
@@ -863,6 +1155,16 @@ def backendMonitor():
             _thread.start_new_thread(persistEntries, ())
             
           drawScreen(response[0], clear=False)
+
+          # Keep the secondary stats interval (7d or 1d) warm for instant tap switching
+          now_ts = utime.time()
+          other_interval = 1 if active_interval == 7 else 7
+          other_stats = stats1d if other_interval == 1 else stats7d
+          other_last_fetch = lastStats1dFetch if other_interval == 1 else lastStats7dFetch
+          if other_stats is None or day_changed or (now_ts - other_last_fetch) >= STATS_REFRESH_INTERVAL_SEC:
+            if fetchStatsInterval(other_interval, local_day):
+              if getBottomMode() == f"{other_interval}d":
+                drawBottomPanel(useLock=False, noNetwork=False)
           
           # Compute next sleep duration based on time until next 5-minute SGV reading
           now_datetime = getRtcDatetime()
@@ -985,12 +1287,12 @@ def accelCallback(t):
   #print("Current acceleration: " + str(acceleration))
   if acceleration[0] > 1.0 and mode == 0: 
     mode = 4 #flip
-    if response != None: drawScreen(response[0])
+    if response != None: drawScreen(response[0], noNetwork=lastNoNetwork)
     config["screen-mode"] = mode
     ap.saveConfigFile(config) 
   elif acceleration[0] < -1.0 and mode == 4: 
     mode = 0 #normal 
-    if response != None: drawScreen(response[0])
+    if response != None: drawScreen(response[0], noNetwork=lastNoNetwork)
     config["screen-mode"] = mode  
     ap.saveConfigFile(config) 
 
@@ -1000,9 +1302,10 @@ start_x = 0
 start_y = 0
 last_x = 0
 last_y = 0
+touch_handled_emergency = False
 
 def touchPadCallback(t):
-    global was_pressed, start_x, start_y, last_x, last_y, SHOW_SECONDS
+    global was_pressed, start_x, start_y, last_x, last_y, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun
     
     M5.update()
     
@@ -1019,12 +1322,14 @@ def touchPadCallback(t):
             was_pressed = True
             start_x = curr_x
             start_y = curr_y
+            touch_handled_emergency = emergency
             print("Touch Start:", start_x, start_y)
             
         # Continuously update the "last known" position while dragging
         last_x = curr_x
         last_y = curr_y
-        onTouchTap()
+        if emergency or start_y < bottomPanelY:
+            onTouchTap()
 
     # === STATE 2: RELEASED (Gesture End) ===
     elif count == 0 and was_pressed:
@@ -1050,22 +1355,29 @@ def touchPadCallback(t):
                 print("^^^ SWIPE UP ^^^")
             onTouchSwipe(t)    
         else:
-            if (last_x < 30 and last_y < 30) or (last_x > SCREEN_WIDTH-30 and last_y > SCREEN_HEIGHT-30):
+            if touch_handled_emergency:
+               touch_handled_emergency = False
+               print("--- TAP (Emergency Silenced) ---")
+            elif (last_x < 30 and last_y < 30) or (last_x > SCREEN_WIDTH-30 and last_y > SCREEN_HEIGHT-30):
                SHOW_SECONDS = not SHOW_SECONDS
                print("--- TAP (Show Seconds " + str(SHOW_SECONDS) + ") ---")
-            #elif (last_x > SCREEN_WIDTH-30 and last_y < 30) or (last_x < 30 and last_y > SCREEN_HEIGHT-30):
-            #   print("--- TAP (Power Off) ---")
-            #   M5.Power.powerOff()
+            elif start_y >= bottomPanelY and last_y >= bottomPanelY:
+               new_bottom = cycleBottomMode()
+               print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
+               if not firstRun:
+                  drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
             else:
                print("--- TAP (No Swipe) ---")
                onTouchTap(saveConfig=True)
 
 
 def localtimeCallback(t):
-  global shuttingDown, mode, secondsDiff, firstRun 
+  global shuttingDown, mode, secondsDiff, firstRun, bottomPanelDirty, lastNoNetwork
   if not shuttingDown:
     printLocaltime(mode, secondsDiff, silent=True, firstRun=firstRun)
     printBatteryLevel(useLock=False, silent=True)
+    if bottomPanelDirty and not firstRun:
+      drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
 
 def onTouchTap(saveConfig=False):
   global emergency, emergencyPause
@@ -1127,6 +1439,13 @@ try:
 except Exception as e:
    print('Weather Monitoring Unit not found')
    sys.print_exception(e)
+
+if envUnit != None:
+   bottomModes = ["weather", "7d", "1d"]
+else:
+   bottomModes = ["7d", "1d"]
+bottomModeIdx = 0
+print('Bottom panel modes:', bottomModes, 'default:', getBottomMode())
 
 rgbUnit = None
 try: 
@@ -1236,6 +1555,10 @@ try:
   sgvDict = readSgvFile()
   dictLen = len(sgvDict)
   print("Loaded " + str(dictLen) + " sgv entries")
+
+  stats7d = readStatsFile(STATS_7D_FILE)
+  stats1d = readStatsFile(STATS_1D_FILE)
+  print("Loaded cached stats (7d=" + str(stats7d != None) + ", 1d=" + str(stats1d != None) + ")")
 
   localtimeTimer = machine.Timer(2)
   localtimeTimer.init(period=1000, callback=localtimeCallback)
