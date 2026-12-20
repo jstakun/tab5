@@ -3,7 +3,7 @@ screenlog.*
 dejavu96.vlw
 uitest.py
 *.log
-improvements.md
+*.md
 drawArrow.py
 typings/
 __pycache__/

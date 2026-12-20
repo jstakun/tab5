@@ -453,9 +453,23 @@ def printLocaltime(mode, secondsDiff, localtime=None, useLock=False, silent=Fals
           f = M5.Display.fontHeight()
           # Visually center clock strictly above the top separator so it never covers the line
           y = max(2, min(TOP_PANEL_BOTTOM_Y - f - 5, int((TOP_PANEL_BOTTOM_Y - f) / 2) + int(f * 0.03)))
-          # Always clear the full clock area strictly above the 5px separator
-          M5.Display.fillRect(0, 0, SCREEN_WIDTH - 170, TOP_PANEL_BOTTOM_Y - 3, M5.Display.COLOR.BLACK)
-          printText(timeStr, int((SCREEN_WIDTH-w)/2), y, silent=silent)  
+          x = int((SCREEN_WIDTH-w)/2)
+          clear_h = TOP_PANEL_BOTTOM_Y - 3
+          geom = (y, f)
+          prev_geom = prevStr.get("clockGeom")
+          if prev_geom is None or prev_geom[2] != geom:
+            # First draw / size change: clear the full clock area once
+            M5.Display.fillRect(0, 0, SCREEN_WIDTH - 170, clear_h, M5.Display.COLOR.BLACK)
+          else:
+            # Flicker-free update: the opaque text cell overwrites its own area,
+            # only erase the leftover strips outside the new text extents
+            px0, px1 = prev_geom[0], prev_geom[1]
+            if px0 < x:
+              M5.Display.fillRect(px0, 0, x - px0, clear_h, M5.Display.COLOR.BLACK)
+            if px1 > x + w:
+              M5.Display.fillRect(x + w, 0, px1 - (x + w), clear_h, M5.Display.COLOR.BLACK)
+          printText(timeStr, x, y, silent=silent)  
+          prevStr["clockGeom"] = (x, x + w, geom)
           prevStr["timeStr"] = timeStr
         finally:
           M5.Display.setTextSize(1)
