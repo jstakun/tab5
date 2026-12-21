@@ -27,6 +27,8 @@ HUMIDITY_LABEL = "%h"
 TEMPC_LABEL = "C"
 
 EMERGENCY_PAUSE_INTERVAL = 1800  #sec = 30 mins
+MAX_BEEPER_VOLUME = 128 # Keep maximum beeper volume capped at 128/255
+LOW_BEEPER_REPEAT_SEC = 60 # Repeat urgent-low pattern every 60s until acknowledged or resolved
 MODES = ["full_all", "full_date", "full_battery", "basic", "flip_full_all", "flip_full_date", "flip_full_battery", "chart", "flip_chart"]
 SGVDICT_FILE = 'sgvdict.txt'
 RESPONSE_FILE = 'response.json'
@@ -98,6 +100,7 @@ swipeRestartDirty = False
 lastNoNetwork = False
 consecutiveTransportFailures = 0
 hw_wdt = None
+emergencyType = None
 
 def tryAcquireDrawLock():
   try:
@@ -781,7 +784,7 @@ def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
         drawScreenLock.release()
 
 def drawScreen(newestEntry, noNetwork=False, clear=True):
-  global response, mode, brightness, emergency, emergencyPause, MIN, MAX, EMERGENCY_MIN, EMERGENCY_MAX, startTime, rgbUnit, secondsDiff, OLD_DATA, OLD_DATA_EMERGENCY, envUnit, humidityStr, pressureStr, tempStr, firstRun, prevStr, bottomPanelY, lastNoNetwork
+  global response, mode, brightness, emergency, emergencyType, emergencyPause, MIN, MAX, EMERGENCY_MIN, EMERGENCY_MAX, startTime, rgbUnit, secondsDiff, OLD_DATA, OLD_DATA_EMERGENCY, envUnit, humidityStr, pressureStr, tempStr, firstRun, prevStr, bottomPanelY, lastNoNetwork
   
   #1280 x 720
   
@@ -817,16 +820,25 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
       saveError(e)
     #print("Is sgv data older than " + str(OLD_DATA) + " minutes?", tooOld)  
 
-    emergencyNew = None
+    emergencyNew = False
+    emergencyTypeNew = None
   
     if tooOld: backgroundColor=DARKGREY; emergencyNew=False
-    elif sgv <= EMERGENCY_MIN: backgroundColor=RED; emergencyNew=(utime.time() > emergencyPause and not tooOld)  
+    elif sgv <= EMERGENCY_MIN:
+      backgroundColor=RED
+      if utime.time() > emergencyPause and not tooOld:
+        emergencyNew = True
+        emergencyTypeNew = "low"
     elif sgv >= (MIN-10) and sgv < MIN and directionStr.endswith("Up"): backgroundColor=DARKGREEN; emergencyNew=False
     elif sgv > EMERGENCY_MIN and sgv < MIN: backgroundColor=RED; emergencyNew=False
     elif sgv >= MIN and sgv <= MAX: backgroundColor=DARKGREEN; emergencyNew=False 
     elif sgv > MAX and sgv <= (MAX+10) and directionStr.endswith("Down"): backgroundColor=DARKGREEN; emergencyNew=False
     elif sgv > MAX and sgv <= EMERGENCY_MAX: backgroundColor=ORANGE; emergencyNew=False
-    elif sgv > EMERGENCY_MAX: backgroundColor=ORANGE; emergencyNew=(utime.time() > emergencyPause and not tooOld)  
+    elif sgv > EMERGENCY_MAX:
+      backgroundColor=ORANGE
+      if utime.time() > emergencyPause and not tooOld:
+        emergencyNew = True
+        emergencyTypeNew = "high"
   
     #battery level emergency
     batteryLevel = getBatteryLevel()
@@ -836,13 +848,17 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     uptime = utime.time() - startTime  
     if (batteryLevel < 10 and batteryLevel > 0 and uptime > 300) and (utime.time() > emergencyPause) and not M5.Power.isCharging(): 
       emergencyNew = True
+      if emergencyTypeNew is None:
+        emergencyTypeNew = "battery"
 
-    #old data emergency
+    #old data emergency (no full-screen clear flash on every minute refresh)
     if utime.time() > emergencyPause and isOlderThan(sgvDateStr, OLD_DATA_EMERGENCY, now):
       emergencyNew = True
-      clear = True   
+      if emergencyTypeNew is None:
+        emergencyTypeNew = "stale"
 
-    emergency = emergencyNew  
+    emergency = emergencyNew
+    emergencyType = emergencyTypeNew
 
     if not emergency and rgbUnit != None:
       rgbUnit.set_color(0, M5.Display.COLOR.BLACK)
@@ -1552,48 +1568,103 @@ def setEmergencyrgbUnitColor(setBeepColorIndex, beepColor):
     rgbUnit.set_color(setBlackColorIndex, M5.Display.COLOR.BLACK)
     rgbUnit.set_color(setBeepColorIndex, beepColor)
         
+def playAlarmPattern(alarm_type, repeat_count=0):
+  global emergency
+  if alarm_type == "low":
+    # Urgent triple high-pitched beep, ramping up to MAX_BEEPER_VOLUME (128)
+    vol = min(MAX_BEEPER_VOLUME, 80 + repeat_count * 24)
+    M5.Speaker.setVolume(vol)
+    for i in range(3):
+      if not emergency:
+        break
+      M5.Speaker.tone(1400, 180)
+      if i < 2:
+        time.sleep(0.30)
+  elif alarm_type == "high":
+    # Gentle double medium-pitched chime (capped <= MAX_BEEPER_VOLUME)
+    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 112))
+    for i in range(2):
+      if not emergency:
+        break
+      M5.Speaker.tone(850, 250)
+      if i < 1:
+        time.sleep(0.40)
+  else:
+    # Single short low blip for low battery or stale data
+    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 96))
+    M5.Speaker.tone(500, 180)
+
 def emergencyMonitor():
-  global emergency, response, rgbUnit, beeperExecuted, EMERGENCY_MAX, EMERGENCY_MIN, OLD_DATA_EMERGENCY
-  useBeeper = False
-  set_colorIndex = 1
+  global emergency, emergencyType, response, rgbUnit, beeperExecuted, EMERGENCY_MAX, EMERGENCY_MIN, OLD_DATA_EMERGENCY
+  set_colorIndex = 0
+  last_alarm_type = None
+  last_beep_time = 0
+  low_repeat_count = 0
+  led_was_on = False
   
   while True:
    try:
     if emergency:
       batteryLevel = getBatteryLevel()
       sgv = response[0]['sgv'] if (response and len(response) > 0 and isinstance(response[0], dict) and 'sgv' in response[0]) else None
-      if batteryLevel < 10:
+      cur_type = emergencyType
+      if cur_type is None:
+        if sgv is not None and sgv <= EMERGENCY_MIN: cur_type = "low"
+        elif sgv is not None and sgv > EMERGENCY_MAX: cur_type = "high"
+        elif batteryLevel < 10: cur_type = "battery"
+        else: cur_type = "stale"
+
+      if cur_type == "battery":
         print('Low battery level ' + str(batteryLevel) + "%!!!")
-      elif sgv is not None and (sgv > EMERGENCY_MAX or sgv <= EMERGENCY_MIN):
-        print('Emergency glucose level ' + str(sgv) + '!!!')
+      elif cur_type in ("low", "high") and sgv is not None:
+        print('Emergency glucose level ' + str(sgv) + ' (' + cur_type + ')!!!')
       else:
         print('SGV data is older than ' + str(OLD_DATA_EMERGENCY) + ' minutes!!!')  
       
       if rgbUnit != None:
-        beepColor = RED
-        if sgv is not None and sgv > EMERGENCY_MAX: beepColor = ORANGE  
+        beepColor = ORANGE if cur_type == "high" else RED
         setEmergencyrgbUnitColor(set_colorIndex, beepColor)
-        set_colorIndex += 1
-        if set_colorIndex > 2: set_colorIndex = 0 
+        set_colorIndex = (set_colorIndex + 1) % 3
 
-      if not beeperExecuted:
-        useBeeper = checkBeeper()
-      if useBeeper:
-        M5.Speaker.setVolume(128)
-        M5.Speaker.tone(1000, 500)
-        M5.Power.setLed(255)
-        time.sleep(1)
+      # Reset single-shot latch if emergency escalated to a different type (e.g. battery/high -> low)
+      if cur_type != last_alarm_type:
+        beeperExecuted = False
+        low_repeat_count = 0
+        last_beep_time = 0
+        last_alarm_type = cur_type
+
+      now_ts = utime.time()
+      should_beep = False
+      if cur_type == "low":
+        if (not beeperExecuted) or ((now_ts - last_beep_time) >= LOW_BEEPER_REPEAT_SEC):
+          should_beep = checkBeeper()
+      elif not beeperExecuted:
+        should_beep = checkBeeper()
+
+      M5.Power.setLed(255)
+      led_was_on = True
+      if should_beep:
+        playAlarmPattern(cur_type, repeat_count=low_repeat_count)
+        beeperExecuted = True
+        last_beep_time = utime.time()
+        if cur_type == "low":
+          low_repeat_count += 1
         M5.Power.setLed(0)
-        beeperExecuted = True   
-        useBeeper = False 
+        led_was_on = False
+        time.sleep(0.5)
       else:
-        M5.Power.setLed(255)
-        time.sleep(1)
+        time.sleep(0.5)
         M5.Power.setLed(0)
-      print("beeperExecuted=" + str(beeperExecuted) + ", useBeeper=" + str(useBeeper))              
+        led_was_on = False
+        time.sleep(0.5)
     else:
+      if led_was_on:
+        M5.Power.setLed(0)
+        led_was_on = False
       beeperExecuted = False
-      useBeeper = False
+      last_alarm_type = None
+      last_beep_time = 0
+      low_repeat_count = 0
       set_colorIndex = 0
       time.sleep(1)
    except Exception as e:
@@ -1734,9 +1805,10 @@ def localtimeCallback(t):
       drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
 
 def onTouchTap(saveConfig=False, smooth=False):
-  global emergency, emergencyPause, configSaveDirty
+  global emergency, emergencyType, emergencyPause, configSaveDirty
   if emergency:
     emergency = False
+    emergencyType = None
     emergencyPause = utime.time() + EMERGENCY_PAUSE_INTERVAL
   else:   
     global brightness, config
