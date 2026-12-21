@@ -27,7 +27,7 @@ HUMIDITY_LABEL = "%h"
 TEMPC_LABEL = "C"
 
 EMERGENCY_PAUSE_INTERVAL = 1800  #sec = 30 mins
-MAX_BEEPER_VOLUME = 128 # Keep maximum beeper volume capped at 128/255
+MAX_BEEPER_VOLUME = 112 # Keep maximum beeper volume capped at 112/255
 LOW_BEEPER_REPEAT_SEC = 60 # Repeat urgent-low pattern every 60s until acknowledged or resolved
 MODES = ["full_all", "full_date", "full_battery", "basic", "flip_full_all", "flip_full_date", "flip_full_battery", "chart", "flip_chart"]
 SGVDICT_FILE = 'sgvdict.txt'
@@ -94,6 +94,13 @@ bottomModes = ["1d", "7d", "30d", "90d"]
 bottomModeIdx = 0
 bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
 bottomPanelDirty = False
+envRefreshDirty = False
+envLock = _thread.allocate_lock()
+envUnit = None
+tempStr = "--"
+pressureStr = "---"
+humidityStr = "--"
+envConsecutiveErrors = 0
 modeChangeDirty = False
 configSaveDirty = False
 swipeRestartDirty = False
@@ -211,9 +218,11 @@ def getBottomInterval():
   return None
 
 def cycleBottomMode():
-  global bottomModes, bottomModeIdx, wakeBackend
+  global bottomModes, bottomModeIdx, wakeBackend, envRefreshDirty
   if len(bottomModes) > 1:
     bottomModeIdx = (bottomModeIdx + 1) % len(bottomModes)
+  if getBottomMode() == "weather":
+    envRefreshDirty = True
   iv = getBottomInterval()
   if iv is not None:
     if statsCache.get(iv) is None or (utime.time() - lastStatsFetch.get(iv, 0)) >= STATS_REFRESH_INTERVALS.get(iv, 3600):
@@ -599,26 +608,48 @@ def printBatteryLevel(useLock=False, silent=False):
     sys.print_exception(e)
     saveError(e)
 
-def readEnvValues():
-  global envUnit
-  t_str = "--"
-  p_str = "---"
-  h_str = "--"
+def refreshEnvValues(allow_reinit=True):
+  global i2c0, envUnit, tempStr, pressureStr, humidityStr, envConsecutiveErrors
+  if envUnit is None:
+    return tempStr, pressureStr, humidityStr
+  if not envLock.acquire(0):
+    return tempStr, pressureStr, humidityStr
   try:
-    if envUnit != None:
-      t_str = "%.0f" % envUnit.read_temperature()
-      p_str = "%.0f" % envUnit.read_pressure()
-      h_str = "%.0f" % envUnit.read_humidity()
-  except Exception as e:
-    sys.print_exception(e)
-  return t_str, p_str, h_str
+    for attempt in range(2 if allow_reinit else 1):
+      try:
+        t_str = "%.0f" % envUnit.read_temperature()
+        p_str = "%.0f" % envUnit.read_pressure()
+        h_str = "%.0f" % envUnit.read_humidity()
+        tempStr, pressureStr, humidityStr = t_str, p_str, h_str
+        envConsecutiveErrors = 0
+        return tempStr, pressureStr, humidityStr
+      except Exception as e:
+        sys.print_exception(e)
+        if attempt == 0 and allow_reinit:
+          try:
+            time.sleep(0.05)
+            i2c0 = I2C(0, scl=Pin(54), sda=Pin(53), freq=40000)
+            envUnit = ENVUnit(i2c=i2c0, type=3)
+          except Exception as re_err:
+            sys.print_exception(re_err)
+            break
+    envConsecutiveErrors += 1
+    if envConsecutiveErrors >= 5:
+      tempStr, pressureStr, humidityStr = "--", "---", "--"
+  finally:
+    envLock.release()
+  return tempStr, pressureStr, humidityStr
 
-def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
+def readEnvValues():
+  return refreshEnvValues(allow_reinit=True)
+
+def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False, refreshEnv=False):
   global prevStr, mode, bottomPanelY, bottomPanelDirty, tempStr, pressureStr, humidityStr, statsCache, MIN, MAX
 
   current_mode = getBottomMode()
   if current_mode == "weather":
-    tempStr, pressureStr, humidityStr = readEnvValues()
+    if refreshEnv:
+      refreshEnvValues(allow_reinit=True)
     stateKey = ("weather", tempStr, pressureStr, humidityStr)
   else:
     interval = getBottomInterval()
@@ -937,8 +968,9 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     w_sgv = M5.Display.textWidth(sgvStr)
     f_sgv = M5.Display.fontHeight()
     sgv_x = sgv_col_x
-    # Visually center SGV digits between top and bottom separators (compensate Montserrat48 top ascent padding)
-    sgv_y = mid_top + int((mid_h - f_sgv) / 2) - int(f_sgv * 0.02)
+    # Visually center SGV digits between top and bottom separators (+16px lower)
+    sgv_y = mid_top + int((mid_h - f_sgv) / 2) - int(f_sgv * 0.02) + 16
+    sgv_bottom_y = sgv_y + int(f_sgv * 0.82)
 
     drawSgv = False
     if ("sgvStr" in prevStr and prevStr["sgvStr"] != sgvStr) or ("sgvStrColor" in prevStr and prevStr["sgvStrColor"] != backgroundColor):
@@ -957,7 +989,7 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
           M5.Display.setTextSize(SGV_UNIT_SIZE)
        unit_x = sgv_x + w_sgv + 8
        # Align visual baseline of mg/dL flush with the bottom of SGV digits
-       unit_y = sgv_y + int(f_sgv * 0.82) - int(fh_unit * 0.82)
+       unit_y = sgv_bottom_y - int(fh_unit * 0.82)
        printText(SGV_LABEL, unit_x, unit_y, font=M5.Display.FONTS.DejaVu40, backgroundColor=None, textColor=DARKGREY, silent=True)
        try:
           M5.Display.clearClipRect()
@@ -1072,7 +1104,8 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
     seg_total_w = 394
     seg_x0 = right_margin - seg_total_w
     seg_h = 34
-    seg_y = mid_top + 249
+    # Align bottom of freshness bar flush with the bottom baseline of SGV and mg/dL
+    seg_y = max(mid_top + row1_clear_h + 10, min(mid_bot - seg_h - 8, sgv_bottom_y - seg_h))
 
     drawDateLines = False
     if "dateStr" in prevStr and prevStr["dateStr"] != lineState:
@@ -1116,10 +1149,10 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
 
     prevStr["dateStr"] = lineState
 
-    # Bottom panel (weather / 7d stats / 1d stats)
+    # Bottom panel (weather / 1d / 7d / 30d / 90d stats)
     bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
     lastNoNetwork = noNetwork
-    drawBottomPanel(useLock=True, noNetwork=noNetwork, forceClear=clear)
+    drawBottomPanel(useLock=True, noNetwork=noNetwork, forceClear=clear, refreshEnv=True)
 
     if firstRun: firstRun = False
     print("Printing screen finished in " + str((utime.time() - s)) + " secs ...")
@@ -1300,7 +1333,7 @@ def fetchStatsInterval(interval, local_day):
   return False
 
 def serviceDeferredUi():
-  global modeChangeDirty, bottomPanelDirty, configSaveDirty, swipeRestartDirty, response, lastNoNetwork, config, mode, firstRun
+  global modeChangeDirty, bottomPanelDirty, envRefreshDirty, configSaveDirty, swipeRestartDirty, response, lastNoNetwork, config, mode, firstRun
   if swipeRestartDirty:
     swipeRestartDirty = False
     ap.saveConfigFile(config)
@@ -1317,6 +1350,10 @@ def serviceDeferredUi():
       drawScreen(response[0], noNetwork=lastNoNetwork, clear=True)
   if bottomPanelDirty and not firstRun:
     drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
+  if envRefreshDirty and not firstRun:
+    envRefreshDirty = False
+    if getBottomMode() == "weather":
+      drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=False, refreshEnv=True)
   return False
 
 def sleepWithLocalRefresh(total_sec):
@@ -1571,18 +1608,18 @@ def setEmergencyrgbUnitColor(setBeepColorIndex, beepColor):
 def playAlarmPattern(alarm_type, repeat_count=0):
   global emergency
   if alarm_type == "low":
-    # Urgent triple high-pitched beep, ramping up to MAX_BEEPER_VOLUME (128)
-    vol = min(MAX_BEEPER_VOLUME, 80 + repeat_count * 24)
+    # Urgent triple high-pitched beep, ramping gently 56 -> 76 -> 96 -> 112 (capped at MAX_BEEPER_VOLUME)
+    vol = min(MAX_BEEPER_VOLUME, 56 + repeat_count * 20)
     M5.Speaker.setVolume(vol)
     for i in range(3):
       if not emergency:
         break
-      M5.Speaker.tone(1400, 180)
+      M5.Speaker.tone(1100, 180)
       if i < 2:
         time.sleep(0.30)
   elif alarm_type == "high":
-    # Gentle double medium-pitched chime (capped <= MAX_BEEPER_VOLUME)
-    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 112))
+    # Gentle double medium-pitched chime
+    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 88))
     for i in range(2):
       if not emergency:
         break
@@ -1591,7 +1628,7 @@ def playAlarmPattern(alarm_type, repeat_count=0):
         time.sleep(0.40)
   else:
     # Single short low blip for low battery or stale data
-    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 96))
+    M5.Speaker.setVolume(min(MAX_BEEPER_VOLUME, 72))
     M5.Speaker.tone(500, 180)
 
 def emergencyMonitor():
@@ -1774,7 +1811,6 @@ def touchPadCallback(t):
                new_bottom = cycleBottomMode()
                print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
                if not firstRun:
-                  bottomPanelDirty = True
                   drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
             elif did_hold_ramp:
                did_hold_ramp = False
@@ -1910,6 +1946,7 @@ try:
    print('Pressure:', pressureStr)
    print('Humidity:', humidityStr) 
 except Exception as e:
+   envUnit = None
    print('Weather Monitoring Unit not found')
    sys.print_exception(e)
 
