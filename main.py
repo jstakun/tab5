@@ -41,11 +41,17 @@ BRIGHTNESS_LEVELS = (1, 8, 20, 45, 90, 150, 210, 255)
 TOP_PANEL_BOTTOM_Y = 204
 BOTTOM_PANEL_DEFAULT_Y = 552
 SEPARATOR_THICKNESS = 5
-POLL_INTERVAL_SEC = 60 # 1-minute interval for dateStr refresh
-REQUEST_TIMEOUT_SEC = 10 # Fast HTTP request timeout for dateStr refresh
+POLL_INTERVAL_SEC = 60 # 1-minute interval for maintenance / offline polling
+REQUEST_TIMEOUT_SEC = 10 # Fast HTTP request timeout
 EXPECTED_INTERVAL_SEC = 300 # Expected SGV reading arrival interval (5 minutes)
 LEAD_TIME_SEC = 5 # Wake up 5s before expected arrival for targeted poll
+ARRIVAL_WINDOW_OVERDUE_MAX_SEC = 90 # Switch from long-poll to 60s GET after 90s overdue (1h warmup / 24h outage)
+BACKFILL_RECOVERY_GAP_SEC = 600 # Invalidate stats cache when recovering after >10 min sensor gap
 TARGET_TIMEOUT_SEC = 25 # Short wait timeout for arrival window request
+STATS_COOLDOWN_SEC = 2 # Brief pause + GC between entries.json and stats.json TLS handshakes
+WIFI_RESET_FAILURE_THRESHOLD = 5 # Reset WiFi after 5 consecutive transport failures
+REBOOT_FAILURE_THRESHOLD = 10 # Hard reboot if WiFi reset fails to restore connectivity
+HW_WDT_TIMEOUT_MS = 120000 # 2-minute hardware watchdog timeout
 MAX_SAVED_ENTRIES = 10
 YEAR = 2025
 SCREEN_WIDTH = 1280
@@ -86,7 +92,21 @@ bottomModes = ["1d", "7d", "30d", "90d"]
 bottomModeIdx = 0
 bottomPanelY = BOTTOM_PANEL_DEFAULT_Y
 bottomPanelDirty = False
+modeChangeDirty = False
+configSaveDirty = False
+swipeRestartDirty = False
 lastNoNetwork = False
+consecutiveTransportFailures = 0
+hw_wdt = None
+
+def tryAcquireDrawLock():
+  try:
+    return drawScreenLock.acquire(0)
+  except TypeError:
+    try:
+      return drawScreenLock.acquire(False)
+    except Exception:
+      return False
 
 def getBatteryLevel():
   v = M5.Power.getBatteryVoltage()
@@ -109,9 +129,26 @@ def isOlderThan(date_str, mins, now_seconds, print_time=False):
   return (diff > (60 * mins) and getBatteryLevel() >= 5)  
 
 def getDateTuple(date_str):
-  [yyyy, mm, dd] = [int(i) for i in date_str.split('T')[0].split('-')]
-  [HH, MM, SS] = [int(i) for i in date_str.split('T')[1].split(':')]
-  return (yyyy, mm, dd, HH, MM, SS, 0, 0)    
+  parts = date_str.strip().split('T')
+  [yyyy, mm, dd] = [int(i) for i in parts[0].split('-')]
+  time_part = parts[1].rstrip('Z')
+  if '+' in time_part:
+    time_part = time_part.split('+', 1)[0]
+  elif '-' in time_part:
+    time_part = time_part.split('-', 1)[0]
+  if '.' in time_part:
+    time_part = time_part.split('.', 1)[0]
+  [HH, MM, SS] = [int(i) for i in time_part.split(':')]
+  return (yyyy, mm, dd, HH, MM, SS, 0, 0)
+
+def sortEntriesDescending(entries_list):
+  if not entries_list or len(entries_list) <= 1:
+    return entries_list
+  try:
+    return sorted(entries_list, key=lambda e: utime.mktime(getDateTuple(e["date"])), reverse=True)
+  except Exception as e:
+    sys.print_exception(e)
+    return entries_list
 
 def printTime(seconds, prefix='', suffix=''):
   m, s = divmod(seconds, 60)
@@ -204,7 +241,7 @@ def readSgvFile():
     saveError(e)
   return d 
 
-def saveError(e):
+def saveError(e, context=None):
   try:
     mode_flag = 'a'
     try:
@@ -212,14 +249,33 @@ def saveError(e):
         mode_flag = 'w'
     except OSError:
       mode_flag = 'w'
+    mem_str = ""
+    try:
+      mem_str = " mem_free=" + str(gc.mem_free())
+    except Exception:
+      pass
     with open(ERROR_LOG_FILE, mode_flag) as file:
-      file.write("--- " + str(utime.time()) + " ---\n")
-      sys.print_exception(e, file)
+      header = "--- " + str(utime.time()) + mem_str
+      if context:
+        header += " [" + str(context) + "]"
+      file.write(header + " ---\n")
+      if isinstance(e, Exception):
+        sys.print_exception(e, file)
+      else:
+        file.write(str(e) + "\n")
   except Exception:
     pass
 
+def _feedWdt():
+  if hw_wdt is not None:
+    try:
+      hw_wdt.feed()
+    except Exception:
+      pass
+
 def syncNtpTime(max_attempts=10):
   for attempt in range(max_attempts):
+    _feedWdt()
     host = NTP_HOSTS[attempt % len(NTP_HOSTS)]
     try:
       if not network.WLAN(network.STA_IF).isconnected():
@@ -442,9 +498,9 @@ def printLocaltime(mode, secondsDiff, localtime=None, useLock=False, silent=Fals
     if SHOW_SECONDS:
       timeStr += f":{s:02d}"
     if not firstRun and ("timeStr" not in prevStr or prevStr["timeStr"] != timeStr):
-      locked = False 
-      if not useLock and not drawScreenLock.locked():
-        locked = drawScreenLock.acquire()
+      locked = False
+      if not useLock:
+        locked = tryAcquireDrawLock()
       if locked or useLock:
         try:
           M5.Display.setFont(M5.Display.FONTS.DejaVu72)  
@@ -488,9 +544,9 @@ def printBatteryLevel(useLock=False, silent=False):
     isCharging = M5.Power.isCharging()
 
     if "batteryLevel" not in prevStr or "isCharging" not in prevStr or prevStr["batteryLevel"] != batteryLevel or prevStr.get("isCharging") != isCharging:
-      locked = False 
-      if not useLock and not drawScreenLock.locked():
-        locked = drawScreenLock.acquire()
+      locked = False
+      if not useLock:
+        locked = tryAcquireDrawLock()
       
       if locked or useLock:
         try:
@@ -607,10 +663,10 @@ def drawBottomPanel(useLock=False, noNetwork=False, forceClear=False):
 
   locked = False
   if not useLock:
-    if drawScreenLock.locked():
+    locked = tryAcquireDrawLock()
+    if not locked:
       bottomPanelDirty = True
       return
-    locked = drawScreenLock.acquire()
 
   if locked or useLock:
     try:
@@ -1066,6 +1122,66 @@ def drawScreen(newestEntry, noNetwork=False, clear=True):
 
 # ------
 
+def resetWifi():
+  try:
+    print("Resetting WiFi interface...")
+    nic = network.WLAN(network.STA_IF)
+    try:
+      nic.disconnect()
+    except Exception:
+      pass
+    try:
+      nic.active(False)
+    except Exception:
+      pass
+    time.sleep(1)
+    nic.active(True)
+    time.sleep(0.5)
+  except Exception as e:
+    sys.print_exception(e)
+    saveError(e, "resetWifi")
+
+def _recordTransportFailure(context, err=None):
+  global consecutiveTransportFailures, shuttingDown
+  consecutiveTransportFailures += 1
+  if err is not None:
+    sys.print_exception(err)
+  if consecutiveTransportFailures == 1 or (consecutiveTransportFailures % WIFI_RESET_FAILURE_THRESHOLD) == 0:
+    saveError(err if err is not None else context, f"{context} fail#{consecutiveTransportFailures}")
+  if consecutiveTransportFailures >= REBOOT_FAILURE_THRESHOLD:
+    print(f"Too many transport failures ({consecutiveTransportFailures}). Rebooting...")
+    saveError(f"Rebooting after {consecutiveTransportFailures} transport failures", context)
+    shuttingDown = True
+    time.sleep(0.5)
+    machine.reset()
+  elif consecutiveTransportFailures == WIFI_RESET_FAILURE_THRESHOLD:
+    resetWifi()
+
+def _connectCredentials(nic, ssid, password, printText=False):
+  if not ssid:
+    return False
+  try:
+    if printText:
+      printCenteredText("Connecting wifi...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY)
+    print('Connecting wifi ' + ssid)
+    try:
+      nic.disconnect()
+    except Exception:
+      pass
+    if password:
+      nic.connect(ssid, password)
+    else:
+      nic.connect(ssid)
+    for _ in range(40):
+      _feedWdt()
+      if nic.isconnected():
+        print("WiFi connected.")
+        return True
+      time.sleep(0.25)
+  except Exception as e:
+    sys.print_exception(e)
+  return False
+
 def connectToWifi(printText = True):
   global wifi_ssid, wifi_password, config, mode
   nic = network.WLAN(network.STA_IF)
@@ -1075,51 +1191,64 @@ def connectToWifi(printText = True):
     return True
 
   if printText == True:
-    printCenteredText("Scanning wifi...", mode, backgroundColor=DARKGREY)
+    printCenteredText("Scanning wifi...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY)
   
-  wifi_password = None
-  wifi_ssid = None  
+  wifi_entries = config.get("wifi", []) if isinstance(config, dict) else []
+  matched_ssid = None
+  matched_password = None
   
   retry = 0
-  while wifi_password == None and retry < 10:
+  scan_attempts = 6 if printText else 2
+  while matched_ssid is None and retry < scan_attempts:
+    _feedWdt()
     try: 
       nets = nic.scan()
       for result in nets:
-        security_type = result[4]
-        is_hidden = result[5]
-        if security_type > 0 and is_hidden == 0:
+        is_hidden = result[5] if len(result) > 5 else 0
+        if is_hidden == 0:
           temp_ssid = result[0].decode()
-          for wifi_entry in config.get("wifi", []):
+          for wifi_entry in wifi_entries:
             if wifi_entry.get("ssid") == temp_ssid:
-              wifi_ssid = temp_ssid
-              wifi_password = wifi_entry.get("password")
+              matched_ssid = temp_ssid
+              matched_password = wifi_entry.get("password", "")
               break
-        if wifi_password != None: break
+        if matched_ssid is not None: break
     except Exception as e:
       sys.print_exception(e)
-      saveError(e)
+      saveError(e, "wifi_scan")
     
-    if wifi_password == None:
+    if matched_ssid is None:
       retry += 1
       time.sleep(1)
 
-  if wifi_password != None:
-    if printText == True:
-       printCenteredText("Connecting wifi...", mode, backgroundColor=DARKGREY) 
-    print('Connecting wifi ' + wifi_ssid)
-    nic.connect(wifi_ssid, wifi_password)
-    # Wait up to 10 seconds for connection
-    for _ in range(40):
-      if nic.isconnected():
-        print("WiFi connected.")
-        return True
-      time.sleep(0.25)
+  if matched_ssid is not None:
+    if _connectCredentials(nic, matched_ssid, matched_password, printText=printText):
+      wifi_ssid = matched_ssid
+      wifi_password = matched_password
+      return True
+
+  # Direct connect fallback (supports hidden SSIDs, open networks, and empty scan after WiFi reset)
+  candidates = []
+  if 'wifi_ssid' in globals() and wifi_ssid:
+    candidates.append((wifi_ssid, wifi_password if 'wifi_password' in globals() else ""))
+  for wifi_entry in wifi_entries:
+    s_name = wifi_entry.get("ssid")
+    if s_name and all(c[0] != s_name for c in candidates):
+      candidates.append((s_name, wifi_entry.get("password", "")))
+
+  for cand_ssid, cand_pw in candidates:
+    if _connectCredentials(nic, cand_ssid, cand_pw, printText=printText):
+      wifi_ssid = cand_ssid
+      wifi_password = cand_pw
+      return True
+
   return False
 
 def fetchStatsInterval(interval, local_day):
-  global API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, statsCache, lastStatsFetch, lastStatsDay
+  global API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, statsCache, lastStatsFetch, lastStatsDay, consecutiveTransportFailures
   resp = None
   try:
+    gc.collect()
     url = f"{API_ENDPOINT}/stats.json?action=stats&interval={interval}&cgmMetrics=true"
     print(f"Fetching {interval}d diabetes stats...")
     resp = requests2.get(
@@ -1136,26 +1265,54 @@ def fetchStatsInterval(interval, local_day):
         statsCache[interval] = data
         lastStatsFetch[interval] = utime.time()
         lastStatsDay[interval] = local_day
+        consecutiveTransportFailures = 0
         saveStatsFile(statsFilename(interval), data)
         return True
+      else:
+        print(f"Stats ({interval}d) error payload: {data}")
     else:
       print(f"Stats ({interval}d) status code: {resp.status_code}")
+      _recordTransportFailure(f"stats_{interval}d_http_{resp.status_code}")
   except Exception as e:
-    sys.print_exception(e)
+    _recordTransportFailure(f"stats_{interval}d", e)
   finally:
     if resp != None:
       try: resp.close()
       except: pass
+    resp = None
+    gc.collect()
+  return False
+
+def serviceDeferredUi():
+  global modeChangeDirty, bottomPanelDirty, configSaveDirty, swipeRestartDirty, response, lastNoNetwork, config, mode, firstRun
+  if swipeRestartDirty:
+    swipeRestartDirty = False
+    ap.saveConfigFile(config)
+    printCenteredText("Restarting...", mode, backgroundColor=RED, clear=True)
+    time.sleep(1)
+    machine.reset()
+    return True
+  if configSaveDirty:
+    configSaveDirty = False
+    ap.saveConfigFile(config)
+  if modeChangeDirty:
+    modeChangeDirty = False
+    if response != None and len(response) > 0:
+      drawScreen(response[0], noNetwork=lastNoNetwork, clear=True)
+  if bottomPanelDirty and not firstRun:
+    drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
   return False
 
 def sleepWithLocalRefresh(total_sec):
-  # Sleep without network calls; redraw freshness bar / age locally every minute
-  global wakeBackend, lastBackendHeartbeat, response, lastNoNetwork
+  # Sleep without network calls; service deferred UI flags and redraw freshness bar locally every minute
+  global wakeBackend, lastBackendHeartbeat, response, lastNoNetwork, modeChangeDirty, bottomPanelDirty, configSaveDirty, swipeRestartDirty
   end = utime.time() + total_sec
   next_refresh = utime.time() + LOCAL_REFRESH_INTERVAL_SEC
   while True:
     now_ts = utime.time()
     lastBackendHeartbeat = now_ts
+    if serviceDeferredUi():
+      return
     if wakeBackend:
       wakeBackend = False
       return
@@ -1168,31 +1325,40 @@ def sleepWithLocalRefresh(total_sec):
           drawScreen(response[0], noNetwork=lastNoNetwork, clear=False)
       except Exception as e:
         sys.print_exception(e)
-        saveError(e)
-    time.sleep(1)
+        saveError(e, "local_refresh")
+    time.sleep(0.2)
+
+def invalidateAllStatsCache():
+  global lastStatsFetch
+  for iv in STATS_INTERVALS:
+    lastStatsFetch[iv] = 0
 
 def backendMonitor():
-  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password, statsCache, lastStatsFetch, lastStatsDay, lastNtpSync, lastBackendHeartbeat
+  global response, API_ENDPOINT, API_TOKEN, LOCALE, TIMEZONE, startTime, sgvDict, secondsDiff, backendResponse, mode, wifi_ssid, wifi_password, statsCache, lastStatsFetch, lastStatsDay, lastNtpSync, lastBackendHeartbeat, consecutiveTransportFailures
   lastid = -1
   last_entry_time = -1
+  last_window_sig = None
   retry_count = 0
   
   while True:
+    backendResponse = None
     lastBackendHeartbeat = utime.time()
+    serviceDeferredUi()
     try:
       # Check and reconnect WiFi if needed
       if not network.WLAN(network.STA_IF).isconnected():
         print("WiFi connection lost. Attempting to reconnect...")
         if not connectToWifi(printText = False):
+            _recordTransportFailure("wifi_reconnect")
             print("Reconnection failed. Retrying in 10s...")
-            time.sleep(10)
+            sleepWithLocalRefresh(10)
             continue
 
       printTime((utime.time() - startTime), prefix="Uptime is")
       s = utime.time()
 
-      # Daily NTP re-sync to prevent long-term RTC clock drift
-      if (s - lastNtpSync) >= NTP_RESYNC_INTERVAL_SEC:
+      # Daily NTP re-sync (or lazy retry if startup fell back to existing RTC)
+      if lastNtpSync == 0 or (s - lastNtpSync) >= NTP_RESYNC_INTERVAL_SEC:
         if syncNtpTime(max_attempts=3) is not None:
           lastNtpSync = utime.time()
 
@@ -1200,11 +1366,20 @@ def backendMonitor():
       now_datetime = getRtcDatetime()
       now = utime.mktime((now_datetime[0], now_datetime[1], now_datetime[2], now_datetime[3], now_datetime[4], now_datetime[5], 0, 0)) + secondsDiff
       local_day = utime.localtime(now)[:3]
-      diff = max(0, now - last_entry_time) if last_entry_time > 0 else 0
-      time_until_target = EXPECTED_INTERVAL_SEC - diff
+      prev_diff = max(0, now - last_entry_time) if last_entry_time > 0 else 0
+      time_until_target = EXPECTED_INTERVAL_SEC - prev_diff
 
-      # Target window: if near 5-minute expected arrival (~5s before) or reading is overdue
-      in_arrival_window = (lastid != -1 and (time_until_target <= LEAD_TIME_SEC or diff >= EXPECTED_INTERVAL_SEC))
+      # Bounded arrival window: long-poll only near expected 5-min arrival (295s..390s).
+      # Beyond 390s overdue (1h warmup / multi-hour sensor outage), drop waitfornextid and poll once/min.
+      in_arrival_window = (
+        lastid != -1
+        and time_until_target <= LEAD_TIME_SEC
+        and prev_diff <= (EXPECTED_INTERVAL_SEC + ARRIVAL_WINDOW_OVERDUE_MAX_SEC)
+      )
+      in_maintenance_mode = (
+        lastid != -1
+        and prev_diff > (EXPECTED_INTERVAL_SEC + ARRIVAL_WINDOW_OVERDUE_MAX_SEC)
+      )
 
       active_interval = getBottomInterval() or 1
       active_stats = statsCache.get(active_interval)
@@ -1220,12 +1395,13 @@ def backendMonitor():
       elif need_all:
         backend_url = f"{API_ENDPOINT}/entries.json?action=all&count=10&interval={active_interval}&cgmMetrics=true"
         backendResponseTimeout = REQUEST_TIMEOUT_SEC
-        print(f"Calling backend (entries + {active_interval}d stats, retry={retry_count})...")
+        print(f"Calling backend (entries + {active_interval}d stats, maint={in_maintenance_mode}, retry={retry_count})...")
       else:
         backend_url = f"{API_ENDPOINT}/entries.json?count=10"
         backendResponseTimeout = REQUEST_TIMEOUT_SEC
-        print(f"Calling backend (1-min dateStr refresh, retry={retry_count})...")
+        print(f"Calling backend (maintenance/offline poll, diff={prev_diff}s, retry={retry_count})...")
 
+      gc.collect()
       backendResponse = requests2.get(
         backend_url, 
         headers={"api-secret": API_TOKEN, "accept-language": LOCALE, "accept-charset": "ascii", "x-gms-tz": TIMEZONE},
@@ -1234,12 +1410,13 @@ def backendMonitor():
       
       print("Response status code:", backendResponse.status_code)
       if backendResponse.status_code == 200:
-        retry_count = 0 # Reset retries on success
         raw_response = backendResponse.json()
         backendResponse.close()
+        backendResponse = None
         gc.collect()
         printTime((utime.time() - s), prefix="Received in")
 
+        stats_bundled = False
         if isinstance(raw_response, dict) and "entries" in raw_response:
           entries_list = raw_response.get("entries")
           new_stats = raw_response.get("stats")
@@ -1248,22 +1425,31 @@ def backendMonitor():
             lastStatsFetch[active_interval] = utime.time()
             lastStatsDay[active_interval] = local_day
             saveStatsFile(statsFilename(active_interval), new_stats)
+            stats_bundled = True
         else:
           entries_list = raw_response
         
-        if entries_list and len(entries_list) > 0:
+        if isinstance(entries_list, list) and len(entries_list) > 0:
+          retry_count = 0
+          consecutiveTransportFailures = 0
+          entries_list = sortEntriesDescending(entries_list)
           response = entries_list
           new_id = response[0]["id"]
           is_new_entry = (new_id != lastid)
+          window_sig = tuple((e.get("id"), e.get("sgv"), e.get("date")) for e in response)
+          is_window_changed = (last_window_sig is not None and window_sig != last_window_sig)
+          is_backfill_only = (is_window_changed and not is_new_entry)
+          is_outage_recovery = (is_new_entry and lastid != -1 and prev_diff > BACKFILL_RECOVERY_GAP_SEC)
+          last_window_sig = window_sig
           
           the_date = getDateTuple(response[0]["date"])
           last_entry_time = utime.mktime(the_date)
           
-          if is_new_entry:
+          if is_new_entry or is_window_changed:
             lastid = new_id
             sgv = response[0]["sgv"]
             sgvDate = response[0]["date"]
-            print("Sgv:", sgv)
+            print("Sgv:", sgv, "(backfill)" if is_backfill_only else "")
             print("Direction:", response[0]["direction"])
             print("Read: " + sgvDate + " (" + TIMEZONE + ")")
             sgvDiff = 0
@@ -1273,19 +1459,28 @@ def backendMonitor():
               persistEntries()
             except Exception as pe:
               sys.print_exception(pe)
-              saveError(pe)
-            
+              saveError(pe, "persistEntries")
+
+          # Invalidate all stats intervals when historical backfill arrives or recovering from outage
+          if is_backfill_only or is_outage_recovery:
+            print("Backfill/outage recovery detected; invalidating stats cache...")
+            invalidateAllStatsCache()
+            if stats_bundled:
+              lastStatsFetch[active_interval] = utime.time()
+
           drawScreen(response[0], clear=False)
           lastBackendHeartbeat = utime.time()
 
-          # Lazily keep inactive stats intervals (1d/7d/30d/90d) warm (at most one per tick)
+          # Lazily refresh at most ONE stale/missing stats interval per cycle (after short cooldown + GC)
           now_ts = utime.time()
-          for iv in STATS_INTERVALS:
-            if iv == active_interval:
+          stats_order = (active_interval,) + tuple(iv for iv in STATS_INTERVALS if iv != active_interval)
+          for iv in stats_order:
+            if iv == active_interval and stats_bundled and lastStatsFetch.get(iv, 0) > 0:
               continue
             iv_day_changed = (lastStatsDay.get(iv) is not None and local_day != lastStatsDay.get(iv))
             iv_stale = (now_ts - lastStatsFetch.get(iv, 0)) >= STATS_REFRESH_INTERVALS.get(iv, 3600)
             if statsCache.get(iv) is None or iv_day_changed or iv_stale:
+              time.sleep(STATS_COOLDOWN_SEC)
               if fetchStatsInterval(iv, local_day):
                 if getBottomMode() == f"{iv}d":
                   drawBottomPanel(useLock=False, noNetwork=False)
@@ -1297,10 +1492,13 @@ def backendMonitor():
           diff = max(0, now - last_entry_time)
           time_until_target = EXPECTED_INTERVAL_SEC - diff
           
-          if is_new_entry:
+          if diff > (EXPECTED_INTERVAL_SEC + ARRIVAL_WINDOW_OVERDUE_MAX_SEC):
+            # Maintenance / multi-hour sensor outage: lightweight 60s polling
+            sleep_time = POLL_INTERVAL_SEC
+          elif is_new_entry:
             sleep_time = max(5, time_until_target - LEAD_TIME_SEC)
           elif time_until_target <= 0:
-            # Overdue reading, short pause before re-checking
+            # Inside bounded 90s arrival window: short retry pause
             sleep_time = 10
           else:
             # Sleep (no network) until just before the next expected reading
@@ -1311,18 +1509,16 @@ def backendMonitor():
           lastBackendHeartbeat = utime.time()
           sleepWithLocalRefresh(sleep_time)
         else:
+          print("Warning: backend returned HTTP 200 with empty/unexpected entries payload")
+          _recordTransportFailure("empty_entries_payload")
           lastBackendHeartbeat = utime.time()
           sleepWithLocalRefresh(POLL_INTERVAL_SEC)
       else:
         raise ValueError("Backend response error code " + str(backendResponse.status_code))   
         
     except Exception as e:
-      if backendResponse != None: 
-        try: backendResponse.close()
-        except: pass
-      
       retry_count += 1
-      sys.print_exception(e)
+      _recordTransportFailure("backendMonitor", e)
       
       if response == None: readResponseFile()
       try: 
@@ -1330,25 +1526,21 @@ def backendMonitor():
           drawScreen(response[0], noNetwork=True, clear=False)
         else:
           printCenteredText("Network error! Please wait.", mode, backgroundColor=RED, clear=True)
-      except Exception as e:
-        sys.print_exception(e)
-        saveError(e)
+      except Exception as de:
+        sys.print_exception(de)
+        saveError(de, "error_draw")
       
       # Exponential backoff: 5, 10, 20, 40, 60, 60...
       wait_time = min(60, 5 * (2**(retry_count-1)))
-      print(f"Backend call error. Retry in {wait_time} secs ...")
-      
-      if retry_count > 5: # Reset WiFi after ~5 consecutive failures
-        print("Too many failures. Resetting WiFi...")
-        nic = network.WLAN(network.STA_IF)
-        nic.disconnect()
-        nic.active(False)
-        time.sleep(1)
-        nic.active(True)
-        retry_count = 0 
-        
+      print(f"Backend call error (fail#{consecutiveTransportFailures}). Retry in {wait_time} secs ...")
       lastBackendHeartbeat = utime.time()
-      time.sleep(wait_time)
+      sleepWithLocalRefresh(wait_time)
+    finally:
+      if backendResponse != None:
+        try: backendResponse.close()
+        except: pass
+        backendResponse = None
+      gc.collect()
     print("---------------------------")
 
 def setEmergencyrgbUnitColor(setBeepColorIndex, beepColor):
@@ -1410,19 +1602,21 @@ def emergencyMonitor():
     time.sleep(1)
 
 def accelCallback(t):
-  global mode, response, config
-  acceleration = M5.Imu.getAccel()
-  #print("Current acceleration: " + str(acceleration))
-  if acceleration[0] > 1.0 and mode == 0: 
-    mode = 4 #flip
-    if response != None: drawScreen(response[0], noNetwork=lastNoNetwork)
-    config["screen-mode"] = mode
-    ap.saveConfigFile(config) 
-  elif acceleration[0] < -1.0 and mode == 4: 
-    mode = 0 #normal 
-    if response != None: drawScreen(response[0], noNetwork=lastNoNetwork)
-    config["screen-mode"] = mode  
-    ap.saveConfigFile(config) 
+  global mode, config, modeChangeDirty, configSaveDirty
+  try:
+    acceleration = M5.Imu.getAccel()
+    if acceleration[0] > 1.0 and mode == 0:
+      mode = 4 #flip
+      config["screen-mode"] = mode
+      modeChangeDirty = True
+      configSaveDirty = True
+    elif acceleration[0] < -1.0 and mode == 4:
+      mode = 0 #normal
+      config["screen-mode"] = mode
+      modeChangeDirty = True
+      configSaveDirty = True
+  except Exception:
+    pass
 
 # --- State Variables ---
 was_pressed = False
@@ -1438,7 +1632,7 @@ def _isCornerTouch(x, y):
     return (x < 30 and y < 30) or (x > SCREEN_WIDTH - 30 and y > SCREEN_HEIGHT - 30)
 
 def touchPadCallback(t):
-    global was_pressed, start_x, start_y, last_x, last_y, hold_frames, did_hold_ramp, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun, config
+    global was_pressed, start_x, start_y, last_x, last_y, hold_frames, did_hold_ramp, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun, config, bottomPanelDirty, configSaveDirty
     
     M5.update()
     
@@ -1509,10 +1703,11 @@ def touchPadCallback(t):
                new_bottom = cycleBottomMode()
                print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
                if not firstRun:
+                  bottomPanelDirty = True
                   drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
             elif did_hold_ramp:
                did_hold_ramp = False
-               ap.saveConfigFile(config)
+               configSaveDirty = True
                print("--- HOLD RELEASE (Brightness Saved) ---")
             else:
                print("--- TAP (No Swipe) ---")
@@ -1520,20 +1715,26 @@ def touchPadCallback(t):
 
 
 def localtimeCallback(t):
-  global shuttingDown, mode, secondsDiff, firstRun, bottomPanelDirty, lastNoNetwork, lastBackendHeartbeat
+  global shuttingDown, mode, secondsDiff, firstRun, bottomPanelDirty, lastNoNetwork, lastBackendHeartbeat, hw_wdt
   if not shuttingDown:
-    if lastBackendHeartbeat > 0 and (utime.time() - lastBackendHeartbeat) > BACKEND_STALL_TIMEOUT_SEC:
+    stalled = (lastBackendHeartbeat > 0 and (utime.time() - lastBackendHeartbeat) > BACKEND_STALL_TIMEOUT_SEC)
+    if stalled:
       print("Backend stalled for >" + str(BACKEND_STALL_TIMEOUT_SEC) + "s! Rebooting...")
       shuttingDown = True
       machine.reset()
       return
+    if hw_wdt is not None:
+      try:
+        hw_wdt.feed()
+      except Exception:
+        pass
     printLocaltime(mode, secondsDiff, silent=True, firstRun=firstRun)
     printBatteryLevel(useLock=False, silent=True)
     if bottomPanelDirty and not firstRun:
       drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
 
 def onTouchTap(saveConfig=False, smooth=False):
-  global emergency, emergencyPause
+  global emergency, emergencyPause, configSaveDirty
   if emergency:
     emergency = False
     emergencyPause = utime.time() + EMERGENCY_PAUSE_INTERVAL
@@ -1553,15 +1754,20 @@ def onTouchTap(saveConfig=False, smooth=False):
     config["brightness"] = brightness
     print("Setting brightness " + str(brightness))
     if saveConfig:
-      ap.saveConfigFile(config)
+      configSaveDirty = True
 
 def onTouchSwipe(t):
-  global shuttingDown, mode, config
+  global shuttingDown, mode, config, swipeRestartDirty, wakeBackend, lastBackendHeartbeat
   config[ap.CONFIG] = 1 if config[ap.CONFIG] == 0 else 0
-  ap.saveConfigFile(config)
-  WDT(timeout=1000)
   shuttingDown = True
-  printCenteredText("Restarting...", mode, backgroundColor=RED, clear=True)  
+  if lastBackendHeartbeat > 0:
+    swipeRestartDirty = True
+    wakeBackend = True
+  else:
+    ap.saveConfigFile(config)
+    printCenteredText("Restarting...", mode, backgroundColor=RED, clear=True)
+    time.sleep(1)
+    machine.reset()
 
 # main app code -------------------------------------------------------------------     
 
@@ -1618,7 +1824,7 @@ brightness = 1
 if config != None and not RESET_BRIGHTNESS_AT_STARTUP: brightness = config["brightness"]
 M5.Widgets.setBrightness(brightness)
 
-printCenteredText("Starting...", mode, backgroundColor=DARKGREY, clear=True)  
+printCenteredText("Starting...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY, clear=True)  
 
 envUnit = None
 
@@ -1691,7 +1897,7 @@ else:
      BEEPER_START_TIME = config["beeperStartTime"]
      BEEPER_END_TIME = config["beeperEndTime"]
      OLD_DATA = config["oldData"]
-     OLD_DATA_EMERGENCY = config["oldDataEmergenc"]
+     OLD_DATA_EMERGENCY = config.get("oldDataEmergency", config.get("oldDataEmergenc", 1440))
 
      if MIN < 30: MIN=30
      if MAX < 100: MAX=100
@@ -1724,23 +1930,40 @@ else:
 # from here code runs only if application is properly configured
 
 try:
+  try:
+    hw_wdt = WDT(timeout=HW_WDT_TIMEOUT_MS)
+    print("Hardware WDT enabled (" + str(HW_WDT_TIMEOUT_MS) + "ms)")
+  except Exception as we:
+    hw_wdt = None
+    print("Hardware WDT unavailable:", we)
+
   if not connectToWifi():
-    printCenteredText("Wifi not connected! Restarting...", mode, backgroundColor=RED, clear=True)
-    time.sleep(10)
+    printCenteredText("Wifi not connected! Restarting...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY, clear=True)
+    for _ in range(10):
+      _feedWdt()
+      time.sleep(1)
     machine.reset()
 
-  printCenteredText("Setting time...", mode, backgroundColor=DARKGREY)
+  printCenteredText("Setting time...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY)
   print('Connecting NTP pools...')
-  now_datetime = syncNtpTime(max_attempts=15)
+  now_datetime = syncNtpTime(max_attempts=10)
   if now_datetime is None:
-    printCenteredText("NTP failed! Restarting...", mode, backgroundColor=RED, clear=True)
-    time.sleep(5)
-    machine.reset()
+    try:
+      now_datetime = getRtcDatetime()
+      print("NTP failed at boot; continuing with existing valid RTC:", now_datetime)
+      lastNtpSync = 0
+    except Exception:
+      printCenteredText("NTP failed! Restarting...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY, clear=True)
+      for _ in range(5):
+        _feedWdt()
+        time.sleep(1)
+      machine.reset()
+  else:
+    lastNtpSync = utime.time()
   startTime = utime.time()
-  lastNtpSync = startTime
   print("\nCurrent UTC datetime " + str(now_datetime))
 
-  printCenteredText("Loading data...", mode, backgroundColor=DARKGREY) 
+  printCenteredText("Loading data...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY) 
 
   sgvDict = readSgvFile()
   dictLen = len(sgvDict)
@@ -1759,5 +1982,7 @@ try:
   _thread.start_new_thread(backendMonitor, ())
 except Exception as e:
   sys.print_exception(e)
-  #saveError(e)
-  printCenteredText("Fix config!", mode, backgroundColor=RED, clear=True)
+  saveError(e, "boot_fatal")
+  printCenteredText("Boot error! Restarting...", mode, backgroundColor=M5.Display.COLOR.BLACK, textColor=DARKGREY, clear=True)
+  time.sleep(10)
+  machine.reset()
