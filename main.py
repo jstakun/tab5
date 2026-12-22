@@ -59,6 +59,7 @@ YEAR = 2025
 SCREEN_WIDTH = 1280
 SCREEN_HEIGHT = 720
 MIN_SWIPE_DIST = 250  # Minimum distance in pixels to count as a swipe
+AP_HOLD_FRAMES = 30   # 3.0s hold (30 x 100ms) on battery area to enter AP config mode
 
 SHOW_SECONDS = False
 RESET_BRIGHTNESS_AT_STARTUP = True
@@ -104,6 +105,8 @@ envConsecutiveErrors = 0
 modeChangeDirty = False
 configSaveDirty = False
 swipeRestartDirty = False
+inApMode = False
+shuttingDown = False
 lastNoNetwork = False
 consecutiveTransportFailures = 0
 hw_wdt = None
@@ -1734,14 +1737,32 @@ last_x = 0
 last_y = 0
 hold_frames = 0
 did_hold_ramp = False
+did_ap_hold = False
 touch_handled_emergency = False
 
-def _isCornerTouch(x, y):
-    return (x < 30 and y < 30) or (x > SCREEN_WIDTH - 30 and y > SCREEN_HEIGHT - 30)
+def _isClockTouch(x, y):
+    return x < SCREEN_WIDTH - 170 and y < TOP_PANEL_BOTTOM_Y
 
+def _isBatteryTouch(x, y):
+    return x >= SCREEN_WIDTH - 170 and y < TOP_PANEL_BOTTOM_Y
+
+def _isMiddleTouch(y):
+    return TOP_PANEL_BOTTOM_Y <= y < bottomPanelY
+
+# Touch & Gesture Map (polled every 100ms by touchPadTimer):
+# - During alarm (emergency): any touch (even dragged/swiped) silences & snoozes 30 min.
+# - In AP config mode (inApMode): tap anywhere saves config=1 and restarts in normal mode.
+# - Clock (x < 1110, y < 204): tap toggles HH:MM <-> HH:MM:SS immediately.
+# - Battery (x >= 1110, y < 204): steady 3s hold enters AP config mode (short tap ignored).
+# - Middle panel (204 <= y < 552): tap cycles brightness; hold ramps smoothly and saves.
+# - Bottom panel (y >= 552): tap cycles weather -> 1d -> 7d -> 30d -> 90d.
+# - Normal-mode swipes (> MIN_SWIPE_DIST): ignored to prevent accidental AP reboots.
 def touchPadCallback(t):
-    global was_pressed, start_x, start_y, last_x, last_y, hold_frames, did_hold_ramp, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun, config, bottomPanelDirty, configSaveDirty
+    global was_pressed, start_x, start_y, last_x, last_y, hold_frames, did_hold_ramp, did_ap_hold, SHOW_SECONDS, touch_handled_emergency, emergency, bottomPanelY, lastNoNetwork, firstRun, config, bottomPanelDirty, configSaveDirty, inApMode, shuttingDown
     
+    if shuttingDown:
+        return
+
     M5.update()
     
     # check how many fingers are touching
@@ -1759,19 +1780,25 @@ def touchPadCallback(t):
             start_y = curr_y
             hold_frames = 0
             did_hold_ramp = False
+            did_ap_hold = False
             touch_handled_emergency = emergency
             print("Touch Start:", start_x, start_y)
             if emergency:
                 onTouchTap()
         else:
             hold_frames += 1
-            # Smooth brightness ramp only on steady hold in upper non-corner screen
-            if (not touch_handled_emergency and start_y < bottomPanelY
-                and not _isCornerTouch(start_x, start_y)
-                and hold_frames >= 4
-                and abs(curr_x - start_x) < 40 and abs(curr_y - start_y) < 40):
-                onTouchTap(smooth=True)
-                did_hold_ramp = True
+            if not inApMode and not touch_handled_emergency:
+                steady = abs(curr_x - start_x) < 40 and abs(curr_y - start_y) < 40
+                # 3-second steady hold on battery area (top-right) enters AP config mode
+                if _isBatteryTouch(start_x, start_y) and steady:
+                    if not did_ap_hold and hold_frames >= AP_HOLD_FRAMES:
+                        did_ap_hold = True
+                        print("--- HOLD 3s (Battery -> AP Config) ---")
+                        onTouchSwipe(t)
+                # Smooth brightness ramp on steady hold in middle panel only
+                elif _isMiddleTouch(start_y) and hold_frames >= 4 and steady:
+                    onTouchTap(smooth=True)
+                    did_hold_ramp = True
             
         # Continuously update the "last known" position while dragging
         last_x = curr_x
@@ -1782,43 +1809,51 @@ def touchPadCallback(t):
         was_pressed = False
         print("Touch Release at:", last_x, last_y)
         
+        # Never allow a drag/swipe while silencing an alarm to trigger other actions
+        if touch_handled_emergency:
+            touch_handled_emergency = False
+            print("--- TAP (Emergency Silenced) ---")
+            return
+
+        if did_ap_hold:
+            did_ap_hold = False
+            return
+
         # Calculate distance moved
         dx = last_x - start_x
         dy = last_y - start_y
-        
-        # Determine Gesture
-        # 1. Check if movement was significant enough
-        if abs(dx) > abs(dy) and abs(dx) > MIN_SWIPE_DIST:
-            if dx > 0:
-                print(">>> SWIPE RIGHT >>>")
-            else:
-                print("<<< SWIPE LEFT <<<")
-            onTouchSwipe(t)    
-        elif abs(dy) > abs(dx) and abs(dy) > MIN_SWIPE_DIST:
-            if dy > 0:
-                print("vvv SWIPE DOWN vvv")
-            else:
-                print("^^^ SWIPE UP ^^^")
-            onTouchSwipe(t)    
-        else:
-            if touch_handled_emergency:
-               touch_handled_emergency = False
-               print("--- TAP (Emergency Silenced) ---")
-            elif _isCornerTouch(last_x, last_y):
-               SHOW_SECONDS = not SHOW_SECONDS
-               print("--- TAP (Show Seconds " + str(SHOW_SECONDS) + ") ---")
-            elif start_y >= bottomPanelY and last_y >= bottomPanelY:
-               new_bottom = cycleBottomMode()
-               print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
-               if not firstRun:
-                  drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
-            elif did_hold_ramp:
-               did_hold_ramp = False
-               configSaveDirty = True
-               print("--- HOLD RELEASE (Brightness Saved) ---")
-            else:
-               print("--- TAP (No Swipe) ---")
-               onTouchTap(saveConfig=True)
+
+        # In AP config mode, a tap anywhere restarts back into normal mode
+        if inApMode:
+            if abs(dx) <= MIN_SWIPE_DIST and abs(dy) <= MIN_SWIPE_DIST:
+                if config != None:
+                    print("--- TAP (AP Mode -> Normal Mode) ---")
+                    onTouchSwipe(t)
+            return
+
+        # Ignore swipes in normal mode so wiping/dragging never causes accidental actions
+        if abs(dx) > MIN_SWIPE_DIST or abs(dy) > MIN_SWIPE_DIST:
+            return
+
+        if _isClockTouch(start_x, start_y) and _isClockTouch(last_x, last_y):
+            SHOW_SECONDS = not SHOW_SECONDS
+            print("--- TAP (Show Seconds " + str(SHOW_SECONDS) + ") ---")
+            if not firstRun:
+                printLocaltime(mode, secondsDiff, silent=True, firstRun=firstRun)
+        elif _isBatteryTouch(start_x, start_y) and _isBatteryTouch(last_x, last_y):
+            print("--- TAP (Battery - hold 3s for AP) ---")
+        elif start_y >= bottomPanelY and last_y >= bottomPanelY:
+            new_bottom = cycleBottomMode()
+            print("--- TAP (Bottom Panel -> " + new_bottom + ") ---")
+            if not firstRun:
+                drawBottomPanel(useLock=False, noNetwork=lastNoNetwork, forceClear=True)
+        elif did_hold_ramp:
+            did_hold_ramp = False
+            configSaveDirty = True
+            print("--- HOLD RELEASE (Brightness Saved) ---")
+        elif _isMiddleTouch(start_y) and _isMiddleTouch(last_y):
+            print("--- TAP (Middle Panel -> Brightness) ---")
+            onTouchTap(saveConfig=True)
 
 
 def localtimeCallback(t):
@@ -1983,6 +2018,7 @@ accelTimer = machine.Timer(3)
 accelTimer.init(period=100, callback=accelCallback)
 
 if config == None or config[ap.CONFIG] == 0:
+   inApMode = True
    printCenteredText("Connect AP ...", mode, backgroundColor=RED, clear=True)
    print("Connect wifi " + ap.SSID)
    def reboot():
